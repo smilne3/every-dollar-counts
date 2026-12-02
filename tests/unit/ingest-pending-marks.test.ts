@@ -338,6 +338,18 @@ describe('a posted card payment takes no marks', () => {
     expect(db.cursorWrites).toEqual([{ cursor: 'c1' }])
     warn.mockRestore()
   })
+
+  it('logs nothing when the pending row had no marks to carry', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const db = freshDb([stored('pend-1')])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1', 250, 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT', 'LOAN_PAYMENTS')], ['pend-1'])
+
+    await syncAndStore(ITEM)
+
+    expect(warn).not.toHaveBeenCalled()
+    warn.mockRestore()
+  })
 })
 
 // Plaid sends the pending row's removal "within the same overall update" as the posted row, not
@@ -458,8 +470,19 @@ describe('a failed carry stops the sync before the cursor moves', () => {
     expect(rowOf(db, 'pend-1')?.removed).toBe(false)
   })
 
-  it('when the carry cannot be written', async () => {
+  it('when the category cannot be written', async () => {
     const db = freshDb([stored('pend-1', { user_category: 'Dining Out' })])
+    db.failCarry = 'statement timeout'
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
+
+    await expect(syncAndStore(ITEM)).rejects.toThrow('pending-marks carry failed: statement timeout')
+    expect(db.cursorWrites).toEqual([])
+    expect(rowOf(db, 'pend-1')?.removed).toBe(false)
+  })
+
+  it('when the reimbursable mark cannot be written', async () => {
+    const db = freshDb([stored('pend-1', { reimbursable_amount: 20, reimbursable_note: 'Split with Sam' })])
     db.failCarry = 'statement timeout'
     installAdmin(db)
     batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
