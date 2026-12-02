@@ -151,6 +151,94 @@ export function idPagedTable<R extends { id: string }>(
   return { requests, selects, query }
 }
 
+// A stand-in for one PostgREST table read that applies everything the read sends, as the server
+// does, for a page whose own filters a test pins (#281). pagedTable models paging and ignores
+// filters; this one also fails a test when a read drops a filter or a bound, or gains one:
+// - .eq(), .gte() and .lt() keep the rows whose column compares so (dates compare as text);
+// - .or() is readAllRows's keyset cursor, or a search (`a.ilike.%term%,b.ilike.%term%`, which keeps
+//   a row if any of the columns holds the term in any case). Every .or() applies, as PostgREST ANDs
+//   repeated `or` params, so a search and a cursor narrow together;
+// - .order() sorts by each column asked for, descending only with `{ ascending: false }`; rows tied
+//   on all of them come back ids descending, an order Postgres may pick;
+// - .range(a, b) and .limit(n) bound the response, and each response is capped at `serverCap`;
+// - `{ count: 'exact' }` in .select() answers `count`, every row the filters match, before bounds.
+// Any other method is missing, so a read that sends one fails instead of having it ignored.
+export function filteringTable(rows: Row[], opts: { serverCap?: number } = {}) {
+  const cap = opts.serverCap ?? 1000
+
+  const orFilter = (filter: string): ((r: Row) => boolean) => {
+    const keyset = filter.match(KEYSET)
+    if (keyset && keyset[1] === keyset[2]) {
+      const [, date, , id] = keyset
+      return (r) => r.date > date || (r.date === date && r.id > id)
+    }
+    const terms = filter.split(',').map((part) => part.match(/^([a-z_]+)\.ilike\.%([^%]*)%$/))
+    if (!terms.every(Boolean)) throw new Error(`unexpected .or() filter: ${filter}`)
+    return (r) =>
+      terms.some((m) => String(r[m![1]] ?? '').toLowerCase().includes(m![2].toLowerCase()))
+  }
+
+  const query = () => {
+    const filters: ((r: Row) => boolean)[] = []
+    const orders: { col: string; ascending: boolean }[] = []
+    let counted = false
+    let range: [number, number] | null = null
+    let limit: number | null = null
+    const chain: Record<string, unknown> = {}
+    chain.select = (_cols: string, options?: { count?: string }) => {
+      counted = options?.count === 'exact'
+      return chain
+    }
+    chain.eq = (col: string, value: unknown) => {
+      filters.push((r) => r[col] === value)
+      return chain
+    }
+    chain.gte = (col: string, value: string) => {
+      filters.push((r) => String(r[col]) >= value)
+      return chain
+    }
+    chain.lt = (col: string, value: string) => {
+      filters.push((r) => String(r[col]) < value)
+      return chain
+    }
+    chain.or = (filter: string) => {
+      filters.push(orFilter(filter))
+      return chain
+    }
+    chain.order = (col: string, options?: { ascending?: boolean }) => {
+      orders.push({ col, ascending: options?.ascending ?? true })
+      return chain
+    }
+    chain.range = (from: number, to: number) => {
+      range = [from, to]
+      return chain
+    }
+    chain.limit = (n: number) => {
+      limit = n
+      return chain
+    }
+    chain.then = (resolve: (r: unknown) => unknown) => {
+      const matched = rows.filter((r) => filters.every((f) => f(r)))
+      const sorted = [...matched].sort((x, y) => {
+        for (const { col, ascending } of orders) {
+          const [p, q] = [String(x[col]), String(y[col])]
+          if (p !== q) return (p < q ? -1 : 1) * (ascending ? 1 : -1)
+        }
+        return x.id < y.id ? 1 : -1
+      })
+      const start = range ? range[0] : 0
+      let end = range ? range[1] + 1 : sorted.length
+      if (limit !== null) end = Math.min(end, start + limit)
+      end = Math.min(end, start + cap)
+      const count = counted ? matched.length : null
+      return Promise.resolve({ data: sorted.slice(start, end), count, error: null }).then(resolve)
+    }
+    return chain
+  }
+
+  return { query }
+}
+
 // `n` category_rules rows with sortable ids, all in one household.
 export function ruleRows(n: number) {
   return Array.from({ length: n }, (_, i) => ({

@@ -15,6 +15,7 @@ import { filterByCategory, filterByFlow } from '@/lib/category-views'
 import { buildSpendContext } from '@/lib/spend-context'
 import { currentHouseholdId } from '@/lib/household'
 import { listItemsForHousehold } from '@/lib/plaid-items'
+import { readAllRows } from '@/lib/read-all'
 
 export default async function TransactionsPage({
   searchParams,
@@ -92,26 +93,46 @@ export default async function TransactionsPage({
   const page = inMemoryFiltered ? 1 : Math.max(1, Number(pageParam) || 1)
   const from = (page - 1) * PER_PAGE
 
-  // { count: 'exact' } returns the TOTAL matching count alongside the ranged page, so the list can
-  // say "Showing 200 of 1,847" instead of silently ending at 200 (#7).
-  let query = supabase
-    .from('transactions')
-    .select(
-      `id, name, merchant_name, amount, date, user_category, pfc_primary, pfc_detailed, account_id, reimbursable_amount, reimbursable_note, ${SUGGESTION_EMBED}`,
-      { count: 'exact' }
-    )
-    .eq('removed', false)
-    .order('date', { ascending: false })
-    .order('id', { ascending: false })  // #50: `date` is day-granular and ties constantly; without a unique second key Postgres may return tied rows in any order, so an UPDATE reshuffles the list under the reader.
-    .range(from, from + PER_PAGE - 1)
-  if (safe) query = query.or(`name.ilike.%${safe}%,merchant_name.ilike.%${safe}%`)
-  // Account and month are plain columns — filter in SQL.
-  if (account) query = query.eq('account_id', account)
-  if (month) query = query.gte('date', monthStart!).lt('date', monthEnd!)
-  const { data: txns, count, error: txnsError } = await query
+  const columns = `id, name, merchant_name, amount, date, user_category, pfc_primary, pfc_detailed, account_id, reimbursable_amount, reimbursable_note, ${SUGGESTION_EMBED}`
+
   // "No transactions" and "we could not read your transactions" must not look the same (#46).
-  if (txnsError) throw new Error(`could not read transactions: ${txnsError.message}`)
-  const totalMatching = count ?? 0
+  let txns
+  let totalMatching
+  if (inMemoryFiltered) {
+    // Category and flow are worked out in code, so these views read every row the SQL filters match
+    // (the month's, or with no month the whole history's) and filter them in memory below. One page
+    // of 200 left a busy month's older rows out (#281). Search, account and month narrow the read in
+    // SQL, as they do the plain list's page. readAllRows reads oldest first, by date and then id, so
+    // reversed it is the plain list's newest first.
+    const { data, error } = await readAllRows(() => {
+      let query = supabase.from('transactions').select(columns).eq('removed', false)
+      if (safe) query = query.or(`name.ilike.%${safe}%,merchant_name.ilike.%${safe}%`)
+      if (account) query = query.eq('account_id', account)
+      if (month) query = query.gte('date', monthStart!).lt('date', monthEnd!)
+      return query
+    })
+    if (error) throw new Error(`could not read transactions: ${error.message}`)
+    txns = data.reverse()
+    totalMatching = data.length
+  } else {
+    // { count: 'exact' } returns the TOTAL matching count alongside the ranged page, so the list can
+    // say "Showing 200 of 1,847" instead of silently ending at 200 (#7).
+    let query = supabase
+      .from('transactions')
+      .select(columns, { count: 'exact' })
+      .eq('removed', false)
+      .order('date', { ascending: false })
+      .order('id', { ascending: false })  // #50: `date` is day-granular and ties constantly; without a unique second key Postgres may return tied rows in any order, so an UPDATE reshuffles the list under the reader.
+      .range(from, from + PER_PAGE - 1)
+    if (safe) query = query.or(`name.ilike.%${safe}%,merchant_name.ilike.%${safe}%`)
+    // Account and month are plain columns — filter in SQL.
+    if (account) query = query.eq('account_id', account)
+    if (month) query = query.gte('date', monthStart!).lt('date', monthEnd!)
+    const { data, count, error } = await query
+    if (error) throw new Error(`could not read transactions: ${error.message}`)
+    txns = data
+    totalMatching = count ?? 0
+  }
 
   // The fifth money surface (design spec §6/§7): the same SpendContext the other four build, built
   // from this page's own fetched rows — reimbursable now lives on the transaction, so there is no
