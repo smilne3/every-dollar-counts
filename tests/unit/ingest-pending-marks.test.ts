@@ -215,4 +215,74 @@ describe('syncAndStore carries marks from a pending transaction to the posted on
     expect(rowOf(db, 'pend-1')?.removed).toBe(true)
     expect(db.cursorWrites).toEqual([{ cursor: 'c1' }])
   })
+
+  it('carries the reimbursable amount and note', async () => {
+    const db = freshDb([stored('pend-1', { reimbursable_amount: 20, reimbursable_note: 'Split with Sam' })])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
+
+    await syncAndStore(ITEM)
+
+    expect(marksOf(db, 'post-1')).toEqual({ user_category: null, reimbursable_amount: 20, reimbursable_note: 'Split with Sam' })
+  })
+
+  // An authorisation can settle lower. The whole $48.60 was marked; the charge posted at $45.10. The
+  // database refuses a mark above the charge (015_reimbursable_amount.sql), so an unclamped copy would
+  // throw and wedge the sync.
+  it('lowers the amount to the posted charge when it settled lower', async () => {
+    const db = freshDb([stored('pend-1', { amount: 48.6, reimbursable_amount: 48.6, reimbursable_note: 'Team lunch' })])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1', 45.1)], ['pend-1'])
+
+    await syncAndStore(ITEM)
+
+    expect(marksOf(db, 'post-1')).toEqual({ user_category: null, reimbursable_amount: 45.1, reimbursable_note: 'Team lunch' })
+  })
+})
+
+// Plaid re-sends a batch whose cursor never advanced, so a posted row can already be stored, and
+// marked by the person since, when its `added` arrives again.
+describe('a mark already on the posted row wins', () => {
+  const pendingMarks = { user_category: 'Dining Out', reimbursable_amount: 20, reimbursable_note: 'Split with Sam' }
+
+  it('keeps a category picked on the posted row, and still carries the reimbursable mark', async () => {
+    const db = freshDb([
+      stored('pend-1', { removed: true, ...pendingMarks }),
+      stored('post-1', { amount: 52.3, user_category: 'Groceries' }),
+    ])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
+
+    await syncAndStore(ITEM)
+
+    expect(marksOf(db, 'post-1')).toEqual({ user_category: 'Groceries', reimbursable_amount: 20, reimbursable_note: 'Split with Sam' })
+  })
+
+  it('keeps a reimbursable mark set on the posted row, and still carries the category', async () => {
+    const db = freshDb([
+      stored('pend-1', { removed: true, ...pendingMarks }),
+      stored('post-1', { amount: 52.3, reimbursable_amount: 10, reimbursable_note: 'Only the dessert' }),
+    ])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
+
+    await syncAndStore(ITEM)
+
+    expect(marksOf(db, 'post-1')).toEqual({ user_category: 'Dining Out', reimbursable_amount: 10, reimbursable_note: 'Only the dessert' })
+  })
+
+  // The amount and its note are one mark: a note on the posted row means someone has started marking
+  // it, so neither half of the pending mark is written over or beside it.
+  it('keeps a note on the posted row, and does not add the pending amount beside it', async () => {
+    const db = freshDb([
+      stored('pend-1', { removed: true, ...pendingMarks }),
+      stored('post-1', { amount: 52.3, reimbursable_note: 'Ask Sam' }),
+    ])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
+
+    await syncAndStore(ITEM)
+
+    expect(marksOf(db, 'post-1')).toEqual({ user_category: 'Dining Out', reimbursable_amount: null, reimbursable_note: 'Ask Sam' })
+  })
 })

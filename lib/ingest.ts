@@ -135,11 +135,14 @@ export async function syncAndStore(item: {
   }
 
   const pendingIds = added.map((t) => t.pending_transaction_id).filter((id): id is string => !!id)
-  const pendingMarks = new Map<string, { user_category: string | null }>()
+  const pendingMarks = new Map<
+    string,
+    { user_category: string | null; reimbursable_amount: number | null; reimbursable_note: string | null }
+  >()
   if (pendingIds.length) {
     const { data, error } = await supabaseAdmin
       .from('transactions')
-      .select('plaid_transaction_id, user_category')
+      .select('plaid_transaction_id, user_category, reimbursable_amount, reimbursable_note')
       .in('plaid_transaction_id', pendingIds)
     if (error) throw new Error(`pending-marks read failed: ${error.message}`)
     for (const row of data ?? []) pendingMarks.set(row.plaid_transaction_id, row)
@@ -154,12 +157,28 @@ export async function syncAndStore(item: {
 
   for (const t of added) {
     const marks = t.pending_transaction_id ? pendingMarks.get(t.pending_transaction_id) : undefined
-    if (!marks?.user_category) continue
-    const { error } = await supabaseAdmin
-      .from('transactions')
-      .update({ user_category: marks.user_category })
-      .eq('plaid_transaction_id', t.transaction_id)
-    if (error) throw new Error(`pending-marks carry failed: ${error.message}`)
+    if (!marks) continue
+    if (marks.user_category) {
+      const { error } = await supabaseAdmin
+        .from('transactions')
+        .update({ user_category: marks.user_category })
+        .eq('plaid_transaction_id', t.transaction_id)
+        .is('user_category', null)
+      if (error) throw new Error(`pending-marks carry failed: ${error.message}`)
+    }
+    const amount = clampReimbursable(
+      marks.reimbursable_amount === null ? null : Number(marks.reimbursable_amount),
+      t.amount
+    )
+    if (amount !== null) {
+      const { error } = await supabaseAdmin
+        .from('transactions')
+        .update({ reimbursable_amount: amount, reimbursable_note: marks.reimbursable_note })
+        .eq('plaid_transaction_id', t.transaction_id)
+        .is('reimbursable_amount', null)
+        .is('reimbursable_note', null)
+      if (error) throw new Error(`pending-marks carry failed: ${error.message}`)
+    }
   }
   if (removed.length) {
     const { error } = await supabaseAdmin
