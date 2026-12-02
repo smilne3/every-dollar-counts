@@ -1,0 +1,218 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+
+// #279. When the bank posts a pending transaction, Plaid removes the pending one and sends the posted
+// one with a new transaction_id, naming the pending one in `pending_transaction_id`. The person may
+// have marked the pending row while it waited. These tests run syncAndStore against an in-memory
+// transactions table that applies every filter the code sends, the way PostgREST would: a stand-in
+// that answered the same whatever the filters were would let a dropped guard pass (#99).
+const { supabaseAdmin } = vi.hoisted(() => ({ supabaseAdmin: { from: vi.fn() } }))
+vi.mock('@/lib/supabase/admin', () => ({ supabaseAdmin }))
+
+const { syncItem } = vi.hoisted(() => ({ syncItem: vi.fn() }))
+vi.mock('@/lib/sync', () => ({ syncItem }))
+
+const { assertEnvMatchesDatabase } = vi.hoisted(() => ({ assertEnvMatchesDatabase: vi.fn() }))
+vi.mock('@/lib/app-env', () => ({ assertEnvMatchesDatabase }))
+
+vi.mock('@/lib/plaid', () => ({ plaidEnv: 'sandbox', plaidClient: {} }))
+
+import { syncAndStore } from '@/lib/ingest'
+
+type Row = {
+  household_id: string
+  account_id: string
+  plaid_transaction_id: string
+  amount: number
+  date: string
+  name: string
+  merchant_name: string | null
+  pfc_primary: string | null
+  pfc_detailed: string | null
+  pfc_confidence: string | null
+  removed: boolean
+  user_category: string | null
+  reimbursable_amount: number | null
+  reimbursable_note: string | null
+}
+type Col = keyof Row
+type Result = { data?: unknown; error: { message: string } | null }
+
+type Db = {
+  rows: Row[]
+  // The id list of each read that asks for rows by plaid_transaction_id.
+  reads: string[][]
+  cursorWrites: unknown[]
+  failRead: string | null
+  emptyRead: boolean
+  failCarry: string | null
+}
+
+// The filters a query can carry. Each one narrows the rows the query reads or writes; nothing runs
+// until the query is awaited, as with postgrest-js.
+interface Where extends PromiseLike<Result> {
+  eq(col: Col, value: unknown): Where
+  in(col: Col, values: unknown[]): Where
+  is(col: Col, value: null): Where
+  not(col: Col, op: 'is', value: null): Where
+}
+
+function where(onIn: (col: Col, values: unknown[]) => void, run: (match: (r: Row) => boolean) => Result): Where {
+  const tests: ((r: Row) => boolean)[] = []
+  const q: Where = {
+    // SQL's `=`: a null never equals anything, so .eq(col, null) matches no row. That is .is's job.
+    eq: (col, value) => (tests.push((r) => r[col] !== null && r[col] === value), q),
+    in: (col, values) => (onIn(col, values), tests.push((r) => values.includes(r[col])), q),
+    is: (col, value) => (tests.push((r) => r[col] === value), q),
+    not: (col, _op, value) => (tests.push((r) => r[col] !== value), q),
+    then: (ok, err) => Promise.resolve().then(() => run((r) => tests.every((t) => t(r)))).then(ok, err),
+  }
+  return q
+}
+
+// db/migrations/015_reimbursable_amount.sql: reimbursable_amount_within_transaction.
+const breaksCheck = (r: Row) =>
+  r.reimbursable_amount !== null && !(r.reimbursable_amount > 0 && r.reimbursable_amount <= Math.abs(r.amount))
+const CHECK_ERROR = { message: 'new row violates check constraint "reimbursable_amount_within_transaction"' }
+
+const EMPTY_MARKS = { user_category: null, reimbursable_amount: null, reimbursable_note: null }
+
+function installAdmin(db: Db) {
+  supabaseAdmin.from.mockImplementation((table: string) => {
+    if (table === 'accounts') {
+      return {
+        select: () => ({
+          eq: () => Promise.resolve({ data: [{ account_id: 'card-1', type: 'credit' }], error: null }),
+        }),
+      }
+    }
+    if (table === 'plaid_items') {
+      return {
+        update: (patch: unknown) => {
+          db.cursorWrites.push(patch)
+          return { eq: () => Promise.resolve({ error: null }) }
+        },
+      }
+    }
+    if (table !== 'transactions') throw new Error(`unexpected table: ${table}`)
+    return {
+      select: (columns: string) => {
+        const names = columns.split(',').map((c) => c.trim()) as Col[]
+        return where(
+          (col, values) => {
+            if (col === 'plaid_transaction_id') db.reads.push(values as string[])
+          },
+          (match) => {
+            if (db.failRead) return { data: null, error: { message: db.failRead } }
+            if (db.emptyRead) return { data: null, error: null }
+            const data = db.rows.filter(match).map((r) => Object.fromEntries(names.map((n) => [n, r[n]])))
+            return { data, error: null }
+          }
+        )
+      },
+      // ON CONFLICT (plaid_transaction_id) DO UPDATE writes exactly the keys it is given, so a column
+      // the payload leaves out keeps what the row held.
+      upsert: (incoming: Partial<Row>[]) => {
+        const next = db.rows.map((r) => ({ ...r }))
+        for (const patch of incoming) {
+          const at = next.findIndex((r) => r.plaid_transaction_id === patch.plaid_transaction_id)
+          if (at === -1) next.push({ ...EMPTY_MARKS, ...patch } as Row)
+          else next[at] = { ...next[at], ...patch }
+        }
+        if (next.some(breaksCheck)) return Promise.resolve({ error: CHECK_ERROR })
+        db.rows = next
+        return Promise.resolve({ error: null })
+      },
+      update: (patch: Partial<Row>) =>
+        where(
+          () => {},
+          (match) => {
+            if (db.failCarry && !('removed' in patch)) return { error: { message: db.failCarry } }
+            const next = db.rows.map((r) => (match(r) ? { ...r, ...patch } : r))
+            if (next.some(breaksCheck)) return { error: CHECK_ERROR }
+            db.rows = next
+            return { error: null }
+          }
+        ),
+    }
+  })
+}
+
+function freshDb(rows: Row[]): Db {
+  return { rows, reads: [], cursorWrites: [], failRead: null, emptyRead: false, failCarry: null }
+}
+
+// A row as storage holds it. Illustrative values throughout.
+function stored(plaidId: string, over: Partial<Row> = {}): Row {
+  return {
+    household_id: 'hh-1',
+    account_id: 'card-1',
+    plaid_transaction_id: plaidId,
+    amount: 48.6,
+    date: '2026-09-12',
+    name: 'CORNER BISTRO',
+    merchant_name: 'Corner Bistro',
+    pfc_primary: 'FOOD_AND_DRINK',
+    pfc_detailed: 'FOOD_AND_DRINK_RESTAURANT',
+    pfc_confidence: 'HIGH',
+    removed: false,
+    ...EMPTY_MARKS,
+    ...over,
+  }
+}
+
+// A transaction as Plaid sends it in `added`.
+function plaidTxn(
+  transactionId: string,
+  pendingId: string | null,
+  amount = 52.3,
+  detailed = 'FOOD_AND_DRINK_RESTAURANT',
+  primary = 'FOOD_AND_DRINK'
+) {
+  return {
+    account_id: 'card-1',
+    transaction_id: transactionId,
+    pending_transaction_id: pendingId,
+    amount,
+    date: '2026-09-14',
+    name: 'CORNER BISTRO',
+    merchant_name: 'Corner Bistro',
+    personal_finance_category: { primary, detailed, confidence_level: 'HIGH' },
+  }
+}
+
+function batch(added: unknown[], removedIds: string[] = []) {
+  syncItem.mockResolvedValue({
+    added,
+    modified: [],
+    removed: removedIds.map((transaction_id) => ({ transaction_id })),
+    next_cursor: 'c1',
+  })
+}
+
+const ITEM = { id: 'item-1', household_id: 'hh-1', access_token: 'tok', cursor: 'c0' }
+const rowOf = (db: Db, plaidId: string) => db.rows.find((r) => r.plaid_transaction_id === plaidId)
+const marksOf = (db: Db, plaidId: string) => {
+  const r = rowOf(db, plaidId)
+  return r && { user_category: r.user_category, reimbursable_amount: r.reimbursable_amount, reimbursable_note: r.reimbursable_note }
+}
+
+beforeEach(() => {
+  supabaseAdmin.from.mockReset()
+  syncItem.mockReset()
+  assertEnvMatchesDatabase.mockReset()
+  assertEnvMatchesDatabase.mockResolvedValue(undefined)
+})
+
+describe('syncAndStore carries marks from a pending transaction to the posted one', () => {
+  it('gives the posted transaction the category picked on its pending row', async () => {
+    const db = freshDb([stored('pend-1', { user_category: 'Dining Out' })])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
+
+    await syncAndStore(ITEM)
+
+    expect(rowOf(db, 'post-1')?.user_category).toBe('Dining Out')
+    expect(rowOf(db, 'pend-1')?.removed).toBe(true)
+    expect(db.cursorWrites).toEqual([{ cursor: 'c1' }])
+  })
+})

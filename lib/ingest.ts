@@ -134,11 +134,32 @@ export async function syncAndStore(item: {
     }
   }
 
+  const pendingIds = added.map((t) => t.pending_transaction_id).filter((id): id is string => !!id)
+  const pendingMarks = new Map<string, { user_category: string | null }>()
+  if (pendingIds.length) {
+    const { data, error } = await supabaseAdmin
+      .from('transactions')
+      .select('plaid_transaction_id, user_category')
+      .in('plaid_transaction_id', pendingIds)
+    if (error) throw new Error(`pending-marks read failed: ${error.message}`)
+    for (const row of data ?? []) pendingMarks.set(row.plaid_transaction_id, row)
+  }
+
   if (upserts.length) {
     const { error } = await supabaseAdmin
       .from('transactions')
       .upsert(upserts, { onConflict: 'plaid_transaction_id' })
     if (error) throw new Error(`transactions upsert failed: ${error.message}`)
+  }
+
+  for (const t of added) {
+    const marks = t.pending_transaction_id ? pendingMarks.get(t.pending_transaction_id) : undefined
+    if (!marks?.user_category) continue
+    const { error } = await supabaseAdmin
+      .from('transactions')
+      .update({ user_category: marks.user_category })
+      .eq('plaid_transaction_id', t.transaction_id)
+    if (error) throw new Error(`pending-marks carry failed: ${error.message}`)
   }
   if (removed.length) {
     const { error } = await supabaseAdmin
