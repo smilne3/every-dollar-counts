@@ -8,19 +8,19 @@ const { upsert, getUser, assertEnvMatchesDatabase } = vi.hoisted(() => ({
   assertEnvMatchesDatabase: vi.fn(),
 }))
 
-vi.mock('@/lib/supabase/server', () => ({
-  createClient: async () => ({
-    auth: { getUser },
-    from: (table: string) =>
-      table === 'memberships'
-        ? {
-            select: () => ({
-              limit: () => ({ maybeSingle: async () => ({ data: { household_id: 'hh-1' }, error: null }) }),
-            }),
-          }
-        : { upsert },
-  }),
-}))
+// The membership answers as rows, as PostgREST sends them (#273).
+vi.mock('@/lib/supabase/server', async () => {
+  const { rowsRead } = await import('../stubs/rows-read')
+  return {
+    createClient: async () => ({
+      auth: { getUser },
+      from: (table: string) =>
+        table === 'memberships'
+          ? { select: () => ({ limit: () => rowsRead({ data: [{ household_id: 'hh-1' }], error: null }) }) }
+          : { upsert },
+    }),
+  }
+})
 
 vi.mock('@/lib/plaid', () => ({ plaidEnv: 'sandbox' }))
 vi.mock('@/lib/supabase/admin', () => ({ supabaseAdmin: {} }))

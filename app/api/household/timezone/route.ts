@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { isAuthRetryableFetchError } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/server'
+import { readMembership } from '@/lib/membership'
 import { isValidTimeZone } from '@/lib/clock'
 import { unknownIfLost } from '@/lib/lost-reply'
 
@@ -32,14 +33,14 @@ export async function POST(req: Request) {
   }
   if (!user) return fail(401, 'Your session ended. Sign in again.')
 
-  const { data: m, error: mError } = await supabase.from('memberships').select('household_id').limit(1).maybeSingle()
-  // A failed read is not "no household" (#162).
-  if (mError) {
-    console.error('[household/timezone] membership read failed', { code: mError.code, message: mError.message })
+  const m = await readMembership(supabase)
+  // A failed read is not "no household" (#162), nor is one that never answered (#273).
+  if (m.state === 'failed') {
+    console.error('[household/timezone] membership read failed', { code: m.error.code, message: m.error.message })
     return fail(500, TRY_AGAIN)
   }
-  if (!m) return fail(403, "Your account isn't part of a household.")
-  const household_id = m.household_id as string
+  if (m.state === 'none') return fail(403, "Your account isn't part of a household.")
+  const household_id = m.householdId
 
   const { error, count, status } = await supabase
     .from('households')

@@ -7,8 +7,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 // The stand-in is strict, as in tests/unit/reimbursable-route.test.ts (#99, #101). The old one
 // returned a count whether or not one was asked for and ignored the update's filter, so dropping
 // { count: 'exact' } or narrowing the update to the wrong row left it green. This one:
-// - resolves the membership read only through .select().limit(1).maybeSingle(), projected to the
-//   columns asked for;
+// - answers the membership read through .select().limit(1) as PostgREST sends it, rows or null data
+//   for an empty body (tests/stubs/rows-read.ts), projected to the columns asked for;
 // - records every filter on the update, which runs only when awaited after the whole chain, against
 //   the households that match each filter's column and value;
 // - returns a count only when { count: 'exact' } is asked for, as PostgREST does;
@@ -20,6 +20,7 @@ import { AuthRetryableFetchError, type AuthError } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/server'
 import { POST } from '@/app/api/household/timezone/route'
 import { NO_ANSWER, REFUSED_5XX } from '../stubs/no-answer'
+import { rowsRead } from '../stubs/rows-read'
 import { answerOf, UNKNOWN_ANSWER } from './helpers/route-answers'
 
 type Row = Record<string, unknown>
@@ -27,17 +28,16 @@ type DbError = { code?: string; message: string } | null
 
 const HOUSEHOLDS: Row[] = [{ id: 'hh-1', name: 'The Test Household', timezone: 'America/New_York' }]
 
-function project(data: Row | null, columns: string): Row | null {
-  if (!data) return data
+function project(row: Row, columns: string): Row {
   const out: Row = {}
-  for (const c of columns.split(',').map((s) => s.trim())) if (c in data) out[c] = data[c]
+  for (const c of columns.split(',').map((s) => s.trim())) if (c in row) out[c] = row[c]
   return out
 }
 
 function makeSupabase({
   user = { id: 'user-1' } as { id: string } | null,
   authError = null as AuthError | null,
-  membership = { data: { household_id: 'hh-1' } as Row | null, error: null as DbError },
+  membership = { data: [{ household_id: 'hh-1' }] as Row[] | null, error: null as DbError },
   // The households the update can reach. None: the update policy is missing, as before #73.
   households = HOUSEHOLDS,
   updateError = null as DbError,
@@ -58,7 +58,7 @@ function makeSupabase({
             return {
               limit: (n: number) => {
                 calls.membership.push(['limit', n])
-                return { maybeSingle: () => Promise.resolve({ ...membership, data: project(membership.data, cols) }) }
+                return rowsRead({ ...membership, data: membership.data && membership.data.map((r) => project(r, cols)) })
               },
             }
           },
@@ -183,8 +183,19 @@ describe('POST /api/household/timezone', () => {
     expect(calls.updates).toHaveLength(0)
   })
 
-  it('answers 403 in words when the account has no household, and writes nothing', async () => {
+  // #273: an empty body is no answer, not "no household". Taken for one, the person was told their
+  // account isn't part of a household, when trying again was the truth.
+  it('answers 500, not 403, when the membership read returns no data and no error, logs it and writes nothing', async () => {
     const calls = makeSupabase({ membership: { data: null, error: null } })
+    const res = await save()
+    expect(res.status).toBe(500)
+    expect(await errorOf(res)).toBe(TRY_AGAIN)
+    expect(logs).toContainEqual(['[household/timezone] membership read failed', { message: 'read returned no data and no error' }])
+    expect(calls.updates).toHaveLength(0)
+  })
+
+  it('answers 403 in words when the account has no household, and writes nothing', async () => {
+    const calls = makeSupabase({ membership: { data: [], error: null } })
     const res = await save()
     expect(res.status).toBe(403)
     expect(await errorOf(res)).toBe("Your account isn't part of a household.")
