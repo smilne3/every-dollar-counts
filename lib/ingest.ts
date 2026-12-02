@@ -3,6 +3,7 @@ import { supabaseAdmin } from '@/lib/supabase/admin'
 import { plaidClient } from '@/lib/plaid'
 import { syncItem } from '@/lib/sync'
 import { clampReimbursable } from '@/lib/reimbursements'
+import { isCardPaymentRow } from '@/lib/categories'
 import { assertEnvMatchesDatabase } from '@/lib/app-env'
 
 // Which accounts carry cash flow lives in lib/account-types.ts, so pages can ask without importing
@@ -145,7 +146,8 @@ export async function syncAndStore(item: {
       .select('plaid_transaction_id, user_category, reimbursable_amount, reimbursable_note')
       .in('plaid_transaction_id', pendingIds)
     if (error) throw new Error(`pending-marks read failed: ${error.message}`)
-    for (const row of data ?? []) pendingMarks.set(row.plaid_transaction_id, row)
+    if (!data) throw new Error('pending-marks read returned no data and no error')
+    for (const row of data) pendingMarks.set(row.plaid_transaction_id, row)
   }
 
   if (upserts.length) {
@@ -158,6 +160,10 @@ export async function syncAndStore(item: {
   for (const t of added) {
     const marks = t.pending_transaction_id ? pendingMarks.get(t.pending_transaction_id) : undefined
     if (!marks) continue
+    if (isCardPaymentRow(t.personal_finance_category?.detailed ?? null)) {
+      console.warn('[plaid] marks not carried to a card payment', { pending: t.pending_transaction_id, posted: t.transaction_id })
+      continue
+    }
     if (marks.user_category) {
       const { error } = await supabaseAdmin
         .from('transactions')

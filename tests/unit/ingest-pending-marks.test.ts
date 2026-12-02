@@ -286,3 +286,154 @@ describe('a mark already on the posted row wins', () => {
     expect(marksOf(db, 'post-1')).toEqual({ user_category: 'Dining Out', reimbursable_amount: null, reimbursable_note: 'Ask Sam' })
   })
 })
+
+// The categorize route refuses a pick on any card payment, and the reimbursable route refuses a mark
+// on an unpicked one (#59, #31): on a card payment either one re-enters it into the totals. The
+// pending row may not have looked like one, so the posted row is what decides.
+describe('a posted card payment takes no marks', () => {
+  it('leaves it unpicked and unmarked, and logs what it did not carry', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const db = freshDb([
+      stored('pend-1', { user_category: 'Shopping', reimbursable_amount: 20, reimbursable_note: 'Split with Sam' }),
+    ])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1', 250, 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT', 'LOAN_PAYMENTS')], ['pend-1'])
+
+    await syncAndStore(ITEM)
+
+    expect(marksOf(db, 'post-1')).toEqual(EMPTY_MARKS)
+    expect(warn).toHaveBeenCalledWith('[plaid] marks not carried to a card payment', { pending: 'pend-1', posted: 'post-1' })
+    expect(db.cursorWrites).toEqual([{ cursor: 'c1' }])
+    warn.mockRestore()
+  })
+})
+
+// Plaid sends the pending row's removal "within the same overall update" as the posted row, not
+// necessarily on the same page, and syncItem drains every page first. So the pending row is found
+// whichever of these it is in by the time the posted row arrives.
+describe('whenever the pending row was removed', () => {
+  it('finds a pending row removed in an earlier sync', async () => {
+    const db = freshDb([stored('pend-1', { removed: true, user_category: 'Dining Out' })])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')])
+
+    await syncAndStore(ITEM)
+
+    expect(rowOf(db, 'post-1')?.user_category).toBe('Dining Out')
+  })
+
+  it('finds a pending row whose removal has not arrived yet', async () => {
+    const db = freshDb([stored('pend-1', { user_category: 'Dining Out' })])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')])
+
+    await syncAndStore(ITEM)
+
+    expect(rowOf(db, 'post-1')?.user_category).toBe('Dining Out')
+    expect(rowOf(db, 'pend-1')?.removed).toBe(false)
+  })
+})
+
+describe('a posted transaction with nothing to carry is stored as before', () => {
+  const asPlaidSendsIt = {
+    household_id: 'hh-1',
+    account_id: 'card-1',
+    plaid_transaction_id: 'post-1',
+    amount: 52.3,
+    date: '2026-09-14',
+    name: 'CORNER BISTRO',
+    merchant_name: 'Corner Bistro',
+    pfc_primary: 'FOOD_AND_DRINK',
+    pfc_detailed: 'FOOD_AND_DRINK_RESTAURANT',
+    pfc_confidence: 'HIGH',
+    removed: false,
+    user_category: null,
+    reimbursable_amount: null,
+    reimbursable_note: null,
+  }
+
+  it('with no pending_transaction_id, it reads nothing extra', async () => {
+    const db = freshDb([stored('pend-1', { user_category: 'Dining Out', reimbursable_amount: 20 })])
+    installAdmin(db)
+    batch([plaidTxn('post-1', null)])
+
+    await syncAndStore(ITEM)
+
+    expect(rowOf(db, 'post-1')).toEqual(asPlaidSendsIt)
+    expect(db.reads).toEqual([])
+    expect(db.cursorWrites).toEqual([{ cursor: 'c1' }])
+  })
+
+  it('with a pending id that matches no stored row', async () => {
+    const db = freshDb([stored('pend-other', { user_category: 'Dining Out', reimbursable_amount: 20 })])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
+
+    await syncAndStore(ITEM)
+
+    expect(rowOf(db, 'post-1')).toEqual(asPlaidSendsIt)
+    expect(db.cursorWrites).toEqual([{ cursor: 'c1' }])
+  })
+
+  it('with a pending row that has no marks', async () => {
+    const db = freshDb([stored('pend-1')])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
+
+    await syncAndStore(ITEM)
+
+    expect(rowOf(db, 'post-1')).toEqual(asPlaidSendsIt)
+  })
+
+  // A note is only ever read beside its amount (lib/receivable.ts reads marked rows), so a note with
+  // no amount is not a mark, and does not move on its own.
+  it('with a pending note but no amount', async () => {
+    const db = freshDb([stored('pend-1', { reimbursable_note: 'Ask Sam' })])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
+
+    await syncAndStore(ITEM)
+
+    expect(rowOf(db, 'post-1')).toEqual(asPlaidSendsIt)
+  })
+})
+
+// Plaid never re-sends a change once the cursor moves past it, and the pending row is removed in the
+// same batch. A carry that failed with the cursor advanced would strand the marks for good; one that
+// throws first gets the whole batch again on the next sync.
+describe('a failed carry stops the sync before the cursor moves', () => {
+  it('when the pending rows cannot be read', async () => {
+    const db = freshDb([stored('pend-1', { user_category: 'Dining Out' })])
+    db.failRead = 'connection reset'
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
+
+    await expect(syncAndStore(ITEM)).rejects.toThrow('pending-marks read failed: connection reset')
+    expect(db.cursorWrites).toEqual([])
+    expect(rowOf(db, 'pend-1')?.removed).toBe(false)
+  })
+
+  // postgrest-js reads an empty response body as no data and no error. Taken as "no pending rows",
+  // it would store the posted row bare and remove the pending one: the bug this fixes (#222, #279).
+  it('when the read answers with no data and no error', async () => {
+    const db = freshDb([stored('pend-1', { user_category: 'Dining Out' })])
+    db.emptyRead = true
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
+
+    await expect(syncAndStore(ITEM)).rejects.toThrow('pending-marks read returned no data and no error')
+    expect(db.cursorWrites).toEqual([])
+    expect(rowOf(db, 'pend-1')?.removed).toBe(false)
+  })
+
+  it('when the carry cannot be written', async () => {
+    const db = freshDb([stored('pend-1', { user_category: 'Dining Out' })])
+    db.failCarry = 'statement timeout'
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
+
+    await expect(syncAndStore(ITEM)).rejects.toThrow('pending-marks carry failed: statement timeout')
+    expect(db.cursorWrites).toEqual([])
+    expect(rowOf(db, 'pend-1')?.removed).toBe(false)
+  })
+})
