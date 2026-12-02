@@ -549,11 +549,12 @@ describe('Transactions category and flow views (#281)', () => {
     })
   })
 
-  // Only a typed URL reaches this today, but a category picker will (#282). 1,050 rows, so the read
-  // also has to page past PostgREST's 1,000-row cap.
+  // Only a typed URL reaches this today, but a category picker will (#282). The row sits mid-way
+  // through 2,100, with more than 1,000 on either side, so one read capped at PostgREST's 1,000 rows
+  // misses it from either end: the read has to page.
   it("lists a category's only row with no month, though it is older than the newest 200", async () => {
-    serve([...foodRows(1050, '2026-03-01'), txn({ id: 'grocery-feb', date: '2026-02-27', user_category: 'Grocery', removed: false })])
-    expect(await listed({ category: 'Grocery' })).toEqual(['grocery-feb'])
+    serve([...foodRows(2100, '2026-01-01'), txn({ id: 'grocery-may', date: '2026-05-31', user_category: 'Grocery', removed: false })])
+    expect(await listed({ category: 'Grocery' })).toEqual(['grocery-may'])
   })
 
   // The words above the list, and whether it pages.
