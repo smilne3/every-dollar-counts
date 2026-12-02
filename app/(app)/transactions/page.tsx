@@ -31,8 +31,8 @@ export default async function TransactionsPage({
 }) {
   const { q, account, category, month, flow, page: pageParam } = await searchParams
   const safe = (q ?? '').replace(/[,()%*]/g, ' ').trim()
-  // Category/flow are filtered in memory over one page, so those views are single-page (they're
-  // month-scoped drill-downs). Ignore any page param on them so a hand-crafted URL can't page into
+  // Category/flow are filtered in memory over every row the SQL filters match (#281), so those views
+  // are one list with no pages. Ignore any page param on them so a hand-crafted URL can't page into
   // the wrong window.
   const inMemoryFiltered = !!(category || flow === 'in' || flow === 'out')
 
@@ -145,8 +145,8 @@ export default async function TransactionsPage({
   if (category) list = filterByCategory(list, category, ctx)
   if (flow === 'in' || flow === 'out') list = filterByFlow(list, flow, ctx)
 
-  // `totalMatching` (a SQL count) doesn't describe the in-memory-filtered views, so those show a
-  // simple count and no paging (see inMemoryFiltered above).
+  // `totalMatching` counts what the SQL filters match, which doesn't describe the in-memory-filtered
+  // views, so those count what they list, and have no paging (see inMemoryFiltered above).
   const shownFrom = list.length ? from + 1 : 0
   const shownTo = from + list.length
   const hasPrev = !inMemoryFiltered && page > 1
