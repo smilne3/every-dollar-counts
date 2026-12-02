@@ -258,17 +258,18 @@ describe('a mark already on the posted row wins', () => {
     expect(marksOf(db, 'post-1')).toEqual({ user_category: 'Groceries', reimbursable_amount: 20, reimbursable_note: 'Split with Sam' })
   })
 
-  it('keeps a reimbursable mark set on the posted row, and still carries the category', async () => {
+  // No note on the posted mark, so the amount alone has to hold it.
+  it('keeps a reimbursable amount set on the posted row, and still carries the category', async () => {
     const db = freshDb([
       stored('pend-1', { removed: true, ...pendingMarks }),
-      stored('post-1', { amount: 52.3, reimbursable_amount: 10, reimbursable_note: 'Only the dessert' }),
+      stored('post-1', { amount: 52.3, reimbursable_amount: 10 }),
     ])
     installAdmin(db)
     batch([plaidTxn('post-1', 'pend-1')], ['pend-1'])
 
     await syncAndStore(ITEM)
 
-    expect(marksOf(db, 'post-1')).toEqual({ user_category: 'Dining Out', reimbursable_amount: 10, reimbursable_note: 'Only the dessert' })
+    expect(marksOf(db, 'post-1')).toEqual({ user_category: 'Dining Out', reimbursable_amount: 10, reimbursable_note: null })
   })
 
   // The amount and its note are one mark: a note on the posted row means someone has started marking
