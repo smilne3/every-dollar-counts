@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { checkSignIn } from '@/lib/auth-check'
+import { readMembership } from '@/lib/membership'
 import { assertEnvMatchesDatabase, envGuardResponse } from '@/lib/app-env'
 import { unknownIfLost } from '@/lib/lost-reply'
 
@@ -76,9 +77,10 @@ export async function POST(req: Request) {
   const supabase = await createClient()
   const refused = (await refusedSignIn(supabase, TRY_AGAIN)) ?? (await refusedEnvironment('added'))
   if (refused) return refused
-  const { data: m, error: mError } = await supabase.from('memberships').select('household_id').limit(1).maybeSingle()
-  if (mError) return failedRead('the household', mError, TRY_AGAIN)
-  if (!m) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
+  // An empty reply is a failed read too, not "unauthorized" (#273).
+  const m = await readMembership(supabase)
+  if (m.state === 'failed') return failedRead('the household', m.error, TRY_AGAIN)
+  if (m.state === 'none') return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
 
   // A new category goes last. Read as a list, not with maybeSingle: that turns an empty reply into no
   // row as well as an empty list, so a failed read would still save the category at 1. Only an
@@ -94,7 +96,7 @@ export async function POST(req: Request) {
 
   const { error, status } = await supabase
     .from('categories')
-    .insert({ household_id: m.household_id, name: clean, pfc_primary: null, sort_order })
+    .insert({ household_id: m.householdId, name: clean, pfc_primary: null, sort_order })
   // An add the database never answered may have landed, so its outcome is unknown
   // (lib/lost-reply.ts). Names are unique per household, so adding it again cannot make two.
   if (error) return unknownIfLost(status, error) ?? NextResponse.json({ error: error.message }, { status: 400 })

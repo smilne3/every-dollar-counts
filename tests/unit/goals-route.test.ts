@@ -4,9 +4,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 // Its messages reach the person verbatim, so none may carry the database's words.
 //
 // The stand-in is strict, as in tests/unit/reimbursable-route.test.ts (#99, #101):
-// - the membership read resolves only through .select().limit(1).maybeSingle(), and projects the
-//   fixture to the columns it asks for, so .single() (which errors on no row) or a narrowed select
-//   cannot pass;
+// - the membership read answers through .select().limit(1) as PostgREST sends it, rows or null data
+//   for an empty body (tests/stubs/rows-read.ts), projected to the columns it asks for, so .single()
+//   (which errors on no row) or a narrowed select cannot pass;
 // - an update or delete records every filter and runs only when awaited after the whole chain,
 //   against the goals that match each filter's column and value;
 // - a write returns a count only when { count: 'exact' } is asked for, as PostgREST does;
@@ -18,6 +18,7 @@ import { AuthRetryableFetchError, type AuthError } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/server'
 import { POST, PATCH, DELETE } from '@/app/api/goals/route'
 import { GATEWAY_502, GATEWAY_520, NO_ANSWER, REFUSED_5XX } from '../stubs/no-answer'
+import { rowsRead } from '../stubs/rows-read'
 import { answerOf, UNKNOWN_ANSWER } from './helpers/route-answers'
 
 type Row = Record<string, unknown>
@@ -29,17 +30,16 @@ const GOALS: Row[] = [
   { id: 'g-2', household_id: 'hh-1', name: 'New roof', target_amount: 9000, saved_amount: 500 },
 ]
 
-function project(data: Row | null, columns: string): Row | null {
-  if (!data) return data
+function project(row: Row, columns: string): Row {
   const out: Row = {}
-  for (const c of columns.split(',').map((s) => s.trim())) if (c in data) out[c] = data[c]
+  for (const c of columns.split(',').map((s) => s.trim())) if (c in row) out[c] = row[c]
   return out
 }
 
 function makeSupabase({
   user = { id: 'user-1' } as { id: string } | null,
   authError = null as AuthError | null,
-  membership = { data: { household_id: 'hh-1' } as Row | null, error: null as DbError },
+  membership = { data: [{ household_id: 'hh-1' }] as Row[] | null, error: null as DbError },
   insertError = null as DbError,
   writeError = null as DbError,
   // A reply for a write in place of its usual one.
@@ -76,7 +76,7 @@ function makeSupabase({
             return {
               limit: (n: number) => {
                 calls.membership.push(['limit', n])
-                return { maybeSingle: () => Promise.resolve({ ...membership, data: project(membership.data, cols) }) }
+                return rowsRead({ ...membership, data: membership.data && membership.data.map((r) => project(r, cols)) })
               },
             }
           },
@@ -193,8 +193,19 @@ describe('POST /api/goals', () => {
     expect(writes(calls)).toBe(0)
   })
 
-  it('answers 403 in words when the account has no household, and writes nothing', async () => {
+  // #273: an empty body is no answer, not "no household". Taken for one, the person was told their
+  // account isn't part of a household, when trying again was the truth.
+  it('answers 500, not 403, when the membership read returns no data and no error, logs it and writes nothing', async () => {
     const calls = makeSupabase({ membership: { data: null, error: null } })
+    const res = await add()
+    expect(res.status).toBe(500)
+    expect(await errorOf(res)).toBe(TRY_AGAIN)
+    expect(logs).toContainEqual(['[goals] membership read failed', { message: 'read returned no data and no error' }])
+    expect(writes(calls)).toBe(0)
+  })
+
+  it('answers 403 in words when the account has no household, and writes nothing', async () => {
+    const calls = makeSupabase({ membership: { data: [], error: null } })
     const res = await add()
     expect(res.status).toBe(403)
     expect(await errorOf(res)).toBe("Your account isn't part of a household.")

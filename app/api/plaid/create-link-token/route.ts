@@ -4,6 +4,7 @@ import { CountryCode, Products } from 'plaid'
 import { plaidClient, plaidEnv } from '@/lib/plaid'
 import { plaidLogSafe, isOutOfItemSlots } from '@/lib/plaid-errors'
 import { createClient } from '@/lib/supabase/server'
+import { readMembership } from '@/lib/membership'
 import { supabaseAdmin } from '@/lib/supabase/admin'
 import { decrypt } from '@/lib/crypto'
 import { assertEnvMatchesDatabase, envGuardResponse } from '@/lib/app-env'
@@ -52,17 +53,13 @@ export async function POST(req: Request) {
   }
   if (!user) return fail(401, 'Your session ended. Sign in again.')
 
-  const { data: membership, error: mError } = await supabase
-    .from('memberships')
-    .select('household_id')
-    .limit(1)
-    .maybeSingle()
-  // A failed read is not "no household" (#46).
-  if (mError) {
-    console.error('[plaid] link token membership read failed', { code: mError.code, message: mError.message })
+  const membership = await readMembership(supabase)
+  // A failed read is not "no household" (#46), nor is one that never answered (#273).
+  if (membership.state === 'failed') {
+    console.error('[plaid] link token membership read failed', { code: membership.error.code, message: membership.error.message })
     return fail(500, NOT_STARTED)
   }
-  if (!membership) return fail(403, "Your account isn't part of a household.")
+  if (membership.state === 'none') return fail(403, "Your account isn't part of a household.")
 
   const body = ((await req.json().catch(() => null)) ?? {}) as Record<string, unknown>
   // A Reconnect must name its bank. Falling back to a new bank's link token instead would open the
@@ -130,7 +127,7 @@ export async function POST(req: Request) {
         })
         return fail(500, NOT_STARTED)
       }
-      if (!item || item.household_id !== membership.household_id) {
+      if (!item || item.household_id !== membership.householdId) {
         return fail(404, "That bank isn't connected any more.")
       }
       // Refuse to reconnect an item from a different Plaid environment: its token is meaningless

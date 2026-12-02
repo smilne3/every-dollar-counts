@@ -39,16 +39,16 @@ vi.mock('@/lib/supabase/admin', () => ({
     }),
   },
 }))
-vi.mock('@/lib/supabase/server', () => ({
-  createClient: async () => ({
-    auth: { getUser: async () => ({ data: { user: { id: 'user-1' } } }) },
-    from: () => ({
-      select: () => ({
-        limit: () => ({ maybeSingle: async () => ({ data: { household_id: 'hh-1' } }) }),
-      }),
+// The membership answers as rows, as PostgREST sends them (#273).
+vi.mock('@/lib/supabase/server', async () => {
+  const { rowsRead } = await import('../stubs/rows-read')
+  return {
+    createClient: async () => ({
+      auth: { getUser: async () => ({ data: { user: { id: 'user-1' } } }) },
+      from: () => ({ select: () => ({ limit: () => rowsRead({ data: [{ household_id: 'hh-1' }], error: null }) }) }),
     }),
-  }),
-}))
+  }
+})
 
 import { POST } from '@/app/api/plaid/sync-transactions/route'
 

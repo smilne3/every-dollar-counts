@@ -4,6 +4,7 @@ import { plaidClient, plaidEnv } from '@/lib/plaid'
 import { fromPlaid, plaidLogSafe } from '@/lib/plaid-errors'
 import { encrypt } from '@/lib/crypto'
 import { createClient } from '@/lib/supabase/server'
+import { readMembership } from '@/lib/membership'
 import { supabaseAdmin } from '@/lib/supabase/admin'
 import { storeAccounts, syncAndStore } from '@/lib/ingest'
 import { recordSlotUsed } from '@/lib/plaid-slots'
@@ -126,18 +127,14 @@ export async function POST(req: Request) {
   }
   if (!user) return fail(401, 'Your session ended. Sign in again.')
 
-  const { data: membership, error: mError } = await supabase
-    .from('memberships')
-    .select('household_id')
-    .limit(1)
-    .maybeSingle()
-  // A failed read is not "no household" (#46).
-  if (mError) {
-    console.error('[plaid] exchange membership read failed', { code: mError.code, message: mError.message })
+  const membership = await readMembership(supabase)
+  // A failed read is not "no household" (#46), nor is one that never answered (#273).
+  if (membership.state === 'failed') {
+    console.error('[plaid] exchange membership read failed', { code: membership.error.code, message: membership.error.message })
     return fail(500, NOT_FINISHED)
   }
-  if (!membership) return fail(403, "Your account isn't part of a household.")
-  const household_id = membership.household_id
+  if (membership.state === 'none') return fail(403, "Your account isn't part of a household.")
+  const household_id = membership.householdId
   const products = body?.products
   const productList = normalizeProducts(products)
 

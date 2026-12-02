@@ -9,6 +9,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 // .maybeSingle() read finds and a list read finds in a list, unless a test gives that table's read
 // an answer of its own (`reads`), as the #241 tests do. There is no .single(): it makes no row an
 // error (PGRST116), the trap .maybeSingle() avoids (#172), so a read sent through it fails here.
+// The membership's answer is always rows, or null data for an empty body, and its .maybeSingle() is
+// derived from them as postgrest-js derives it (tests/stubs/rows-read.ts, #273).
 const { calls, replies, reads, inserted, getUser, assertEnvMatchesDatabase } = vi.hoisted(() => ({
   calls: [] as string[],
   replies: new Map<string, unknown>(),
@@ -17,8 +19,10 @@ const { calls, replies, reads, inserted, getUser, assertEnvMatchesDatabase } = v
   getUser: vi.fn(),
   assertEnvMatchesDatabase: vi.fn(),
 }))
-vi.mock('@/lib/supabase/server', () => {
-  const ROW: Record<string, unknown> = { memberships: { household_id: 'hh-1' }, categories: { name: 'Grocery', sort_order: 3 } }
+vi.mock('@/lib/supabase/server', async () => {
+  const { rowsRead } = await import('../stubs/rows-read')
+  const ROW: Record<string, Record<string, unknown>> = { memberships: { household_id: 'hh-1' }, categories: { name: 'Grocery', sort_order: 3 } }
+  const listOf = (table: string) => reads.get(table) ?? { data: ROW[table] ? [ROW[table]] : [], error: null }
   return {
     createClient: async () => ({
       auth: { getUser },
@@ -33,11 +37,12 @@ vi.mock('@/lib/supabase/server', () => {
           inserted.push(row)
           return chain
         }
-        chain.maybeSingle = async () => reads.get(table) ?? { data: ROW[table] ?? null, error: null }
+        chain.maybeSingle = async () =>
+          table === 'memberships'
+            ? rowsRead(listOf(table) as RowsReply).maybeSingle()
+            : (reads.get(table) ?? { data: ROW[table] ?? null, error: null })
         chain.then = (resolve: (v: unknown) => unknown) =>
-          Promise.resolve(
-            write ? (replies.get(write) ?? { error: null }) : (reads.get(table) ?? { data: ROW[table] ? [ROW[table]] : [], error: null })
-          ).then(resolve)
+          Promise.resolve(write ? (replies.get(write) ?? { error: null }) : listOf(table)).then(resolve)
         return chain
       },
     }),
@@ -54,6 +59,7 @@ import { AuthApiError, AuthRetryableFetchError, AuthSessionMissingError } from '
 import { EnvMismatchError } from '@/lib/app-env'
 import { DELETE, GET, PATCH, POST } from '@/app/api/categories/route'
 import { NO_ANSWER, REFUSED_5XX } from '../stubs/no-answer'
+import type { RowsReply } from '../stubs/rows-read'
 import { answerOf, UNKNOWN_ANSWER } from './helpers/route-answers'
 
 const send = (handler: (req: Request) => Promise<Response>, method: string, body: unknown) =>
@@ -257,12 +263,26 @@ describe('/api/categories: a read that fails (#241)', () => {
     expect(inserted).toEqual([])
     spy.mockRestore()
   })
+
+  // #273: so does the membership read. Taken for no household, an empty reply answered 401
+  // "unauthorized", a signed-out person's answer, when trying again was the truth.
+  it('POST answers 500 and goes no further when the membership read returns no data and no error', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    reads.set('memberships', { data: null, error: null })
+    const res = await add()
+    expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ error: 'That could not be saved. Please try again.' })
+    expect(spy.mock.calls).toEqual([['[categories] could not read the household', { code: undefined, message: 'read returned no data and no error' }]])
+    expect(calls).toEqual(['memberships'])
+    expect(inserted).toEqual([])
+    spy.mockRestore()
+  })
 })
 
 // The same reads finding no row, which is not a failure: each answers as it did before #241.
 describe('/api/categories: a read that finds no row', () => {
   it('POST answers 401 and adds nothing for an account with no household', async () => {
-    reads.set('memberships', { data: null, error: null })
+    reads.set('memberships', { data: [], error: null })
     const res = await add()
     expect(res.status).toBe(401)
     expect(await res.json()).toEqual({ error: 'unauthorized' })

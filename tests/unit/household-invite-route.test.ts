@@ -5,9 +5,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 // carry the database's words.
 //
 // The stand-in is strict, as in tests/unit/reimbursable-route.test.ts (#99, #101). The membership
-// read resolves only through .select().eq().limit(1).maybeSingle(), against membership rows the way
-// RLS and the filter would match them (the caller's own rows, on the column and value given),
-// projected to the columns asked for. The upsert records exactly what it was given, and can get a
+// read answers through .select().eq().limit() as PostgREST sends it (tests/stubs/rows-read.ts):
+// the membership rows the way RLS and the filter would match them (the caller's own rows, on the
+// column and value given), up to the limit, projected to the columns asked for, or null data for an
+// empty body. The upsert records exactly what it was given, and can get a
 // reply of the test's: a request lost in flight, as postgrest-js reports it, or a 5xx refusal (#173).
 vi.mock('@/lib/supabase/server', () => ({ createClient: vi.fn() }))
 
@@ -15,6 +16,7 @@ import { AuthRetryableFetchError, type AuthError } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/server'
 import { POST } from '@/app/api/household/invite/route'
 import { NO_ANSWER, REFUSED_5XX } from '../stubs/no-answer'
+import { rowsRead } from '../stubs/rows-read'
 import { answerOf, UNKNOWN_ANSWER } from './helpers/route-answers'
 
 type Row = Record<string, unknown>
@@ -26,10 +28,9 @@ const MEMBERSHIPS: Row[] = [
   { user_id: 'user-9', household_id: 'hh-9' },
 ]
 
-function project(data: Row | null, columns: string): Row | null {
-  if (!data) return data
+function project(row: Row, columns: string): Row {
   const out: Row = {}
-  for (const c of columns.split(',').map((s) => s.trim())) if (c in data) out[c] = data[c]
+  for (const c of columns.split(',').map((s) => s.trim())) if (c in row) out[c] = row[c]
   return out
 }
 
@@ -37,6 +38,8 @@ function makeSupabase({
   user = { id: 'user-1' } as { id: string } | null,
   authError = null as AuthError | null,
   membershipError = null as DbError,
+  // The membership read gets an empty body: null data and no error, as postgrest-js reads it.
+  membershipEmptyBody = false,
   upsertError = null as DbError,
   // A reply for the upsert in place of its usual one.
   reply = undefined as unknown,
@@ -56,13 +59,10 @@ function makeSupabase({
                 return {
                   limit: (n: number) => {
                     calls.membership.push(['limit', n])
-                    return {
-                      maybeSingle: () => {
-                        if (membershipError) return Promise.resolve({ data: null, error: membershipError })
-                        const row = MEMBERSHIPS.find((r) => r.user_id === user?.id && r[col] === val) ?? null
-                        return Promise.resolve({ data: project(row, cols), error: null })
-                      },
-                    }
+                    if (membershipError) return rowsRead({ data: null, error: membershipError })
+                    if (membershipEmptyBody) return rowsRead({ data: null, error: null })
+                    const rows = MEMBERSHIPS.filter((r) => r.user_id === user?.id && r[col] === val)
+                    return rowsRead({ data: rows.slice(0, n).map((r) => project(r, cols)), error: null })
                   },
                 }
               },
@@ -166,6 +166,17 @@ describe('POST /api/household/invite', () => {
     expect(res.status).toBe(500)
     expect(await errorOf(res)).toBe(TRY_AGAIN)
     expect(logs).toContainEqual(['[household/invite] membership read failed', { household_id: 'hh-1', code: '57014', message: 'statement timeout' }])
+    expect(calls.upserts).toHaveLength(0)
+  })
+
+  // #273: an empty body is no answer, not "not your household". Taken for one, the person was told
+  // their account isn't part of the household on the page, when trying again was the truth.
+  it('answers 500, not 403, when the membership read returns no data and no error, logs it and writes nothing', async () => {
+    const calls = makeSupabase({ membershipEmptyBody: true })
+    const res = await invite()
+    expect(res.status).toBe(500)
+    expect(await errorOf(res)).toBe(TRY_AGAIN)
+    expect(logs).toContainEqual(['[household/invite] membership read failed', { household_id: 'hh-1', message: 'read returned no data and no error' }])
     expect(calls.upserts).toHaveLength(0)
   })
 

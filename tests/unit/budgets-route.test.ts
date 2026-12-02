@@ -5,8 +5,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 // person verbatim (BudgetEditor), so none may carry the database's words.
 //
 // The stand-in is strict, as in tests/unit/categorize-route.test.ts (#99, #101):
-// - the membership read only resolves through .limit(1).maybeSingle(), so .single(), which errors
-//   on no row and would turn "no household" into a failed read, cannot pass;
+// - the membership read answers through .limit(1) as PostgREST sends it, rows or null data for an
+//   empty body (tests/stubs/rows-read.ts), so .single(), which errors on no row and would turn "no
+//   household" into a failed read, cannot pass;
 // - the delete is not thenable until it is narrowed to the household and then to the categories
 //   being cleared, so a delete missing either filter cannot produce a result;
 // - either write can go unanswered, as postgrest-js reports a request lost in flight (#173).
@@ -27,6 +28,7 @@ import { EnvMismatchError } from '@/lib/app-env'
 import { createClient } from '@/lib/supabase/server'
 import { POST } from '@/app/api/budgets/route'
 import { NO_ANSWER, REFUSED_5XX } from '../stubs/no-answer'
+import { rowsRead } from '../stubs/rows-read'
 import { answerOf, UNKNOWN_ANSWER } from './helpers/route-answers'
 
 type Row = Record<string, unknown>
@@ -35,7 +37,7 @@ type DbError = { code?: string; message: string } | null
 function makeSupabase({
   user = { id: 'user-1' } as { id: string } | null,
   authError = null as AuthError | null,
-  membership = { data: { household_id: 'hh-1' } as Row | null, error: null as DbError },
+  membership = { data: [{ household_id: 'hh-1' }] as Row[] | null, error: null as DbError },
   upsertError = null as DbError,
   deleteError = null as DbError,
   // A reply for a write in place of its usual one.
@@ -59,7 +61,7 @@ function makeSupabase({
             return {
               limit: (n: number) => {
                 calls.membership.push(['limit', n])
-                return { maybeSingle: () => Promise.resolve(membership) }
+                return rowsRead(membership)
               },
             }
           },
@@ -188,8 +190,19 @@ describe('POST /api/budgets', () => {
     expect(writes(calls)).toBe(0)
   })
 
-  it('answers 403 in words when the account has no household, and writes nothing', async () => {
+  // #273: an empty body is no answer, not "no household". Taken for one, the person was told their
+  // account isn't part of a household, when trying again was the truth.
+  it('answers 500, not 403, when the membership read returns no data and no error, logs it and writes nothing', async () => {
     const calls = makeSupabase({ membership: { data: null, error: null } })
+    const res = await save()
+    expect(res.status).toBe(500)
+    expect(await errorOf(res)).toBe(TRY_AGAIN)
+    expect(logs).toContainEqual(['[budgets] membership read failed', { message: 'read returned no data and no error' }])
+    expect(writes(calls)).toBe(0)
+  })
+
+  it('answers 403 in words when the account has no household, and writes nothing', async () => {
+    const calls = makeSupabase({ membership: { data: [], error: null } })
     const res = await save()
     expect(res.status).toBe(403)
     expect(await errorOf(res)).toBe("Your account isn't part of a household.")
@@ -222,7 +235,7 @@ describe('POST /api/budgets', () => {
   it('checks the environment only for a signed-in member, after the membership read', async () => {
     makeSupabase({ user: null })
     await save()
-    makeSupabase({ membership: { data: null, error: null } })
+    makeSupabase({ membership: { data: [], error: null } })
     await save()
     expect(assertEnvMatchesDatabase).not.toHaveBeenCalled()
     makeSupabase()
