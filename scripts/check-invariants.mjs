@@ -296,7 +296,7 @@ export function checkTxnReads(files) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Categories and rules are read in one place, and only two routes write user_category.
+// 4. Categories and rules are read in one place, and only the files listed below write user_category.
 //
 // #28. A category name comes from resolveCategory (lib/category-rules.ts), over a context only
 // fetchCategoryContext (lib/category-context.ts) can produce. A page that read categories itself
@@ -320,6 +320,11 @@ const RULES_READS_ALLOWED = new Map([
 const USER_CATEGORY_WRITERS = new Map([
   ['app/api/transactions/categorize/route.ts', 'Sets a pick on one transaction, with guards (spec §6.1).'],
   ['app/api/categories/route.ts', 'Rename and delete cascade a category name onto picks (#100).'],
+  [
+    'lib/ingest.ts',
+    "Copies the person's own pick from a pending row to the posted row that replaced it, only where " +
+      'the posted row has none, and never onto a card payment (#279).',
+  ],
 ])
 const VARIABLE_PAYLOADS_ALLOWED = new Map([
   ['lib/ingest.ts', 'Its upserts come from transactionUpsertRow, which never carries user_category (tests/unit/ingest-reimbursable.test.ts).'],

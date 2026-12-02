@@ -225,9 +225,10 @@ describe('user-category-write', () => {
     expect(checkUserCategoryWrites(file('components/X.tsx', `isCreditCardPayment({ pfc_detailed: p, user_category: c })`))).toEqual([])
     expect(checkUserCategoryWrites(file('lib/x.ts', `supabase.from('transactions').select('id, user_category').eq('removed', false)`))).toEqual([])
   })
-  it('allows the categorize and categories routes, and variable payloads in ingest and the sandbox seed', () => {
+  it('allows the categorize and categories routes, the pending-to-posted carry, and variable payloads in ingest and the sandbox seed', () => {
     expect(checkUserCategoryWrites(file('app/api/transactions/categorize/route.ts', `supabase.from('transactions').update({ user_category: picked.name }, { count: 'exact' })`))).toEqual([])
     expect(checkUserCategoryWrites(file('app/api/categories/route.ts', `supabase.from('transactions').update({ user_category: null }).eq('user_category', name)`))).toEqual([])
+    expect(checkUserCategoryWrites(file('lib/ingest.ts', `supabaseAdmin.from('transactions').update({ user_category: category }).eq('plaid_transaction_id', id).is('user_category', null)`))).toEqual([])
     expect(checkUserCategoryWrites(file('lib/ingest.ts', `supabase.from('transactions').upsert(upserts, { onConflict: 'plaid_transaction_id' })`))).toEqual([])
     expect(checkUserCategoryWrites(file('scripts/seed-sandbox-bank.mjs', `db.from('transactions').insert(rows)`))).toEqual([])
   })

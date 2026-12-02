@@ -287,6 +287,38 @@ describe('a mark already on the posted row wins', () => {
   })
 })
 
+describe('which pending rows it reads', () => {
+  // Syncs run as the service role, past RLS, so the read scopes itself.
+  it("never copies another household's marks", async () => {
+    const db = freshDb([stored('pend-1', { household_id: 'hh-2', user_category: 'Dining Out', reimbursable_amount: 20 })])
+    installAdmin(db)
+    batch([plaidTxn('post-1', 'pend-1')])
+
+    await syncAndStore(ITEM)
+
+    expect(marksOf(db, 'post-1')).toEqual(EMPTY_MARKS)
+  })
+
+  // A first sync brings months of posted transactions, most naming a pending one. Their ids go in the
+  // request URL, about 40 characters each, so one read of thousands would be too long for the API to
+  // accept. That error would stop every sync, and the bank would never finish linking.
+  it('reads 100 ids at a time, and carries from every batch', async () => {
+    const added = Array.from({ length: 250 }, (_, i) => plaidTxn(`post-${i}`, `pend-${i}`))
+    const db = freshDb([
+      stored('pend-0', { user_category: 'Dining Out' }),
+      stored('pend-249', { user_category: 'Coffee' }),
+    ])
+    installAdmin(db)
+    batch(added)
+
+    await syncAndStore(ITEM)
+
+    expect(db.reads.map((ids) => ids.length)).toEqual([100, 100, 50])
+    expect(rowOf(db, 'post-0')?.user_category).toBe('Dining Out')
+    expect(rowOf(db, 'post-249')?.user_category).toBe('Coffee')
+  })
+})
+
 // The categorize route refuses a pick on any card payment, and the reimbursable route refuses a mark
 // on an unpicked one (#59, #31): on a card payment either one re-enters it into the totals. The
 // pending row may not have looked like one, so the posted row is what decides.

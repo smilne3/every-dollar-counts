@@ -2,6 +2,7 @@ import 'server-only'
 import { supabaseAdmin } from '@/lib/supabase/admin'
 import { plaidClient } from '@/lib/plaid'
 import { syncItem } from '@/lib/sync'
+import type { Transaction } from 'plaid'
 import { clampReimbursable } from '@/lib/reimbursements'
 import { isCardPaymentRow } from '@/lib/categories'
 import { assertEnvMatchesDatabase } from '@/lib/app-env'
@@ -63,6 +64,86 @@ export function transactionUpsertRow(
     pfc_detailed: t.personal_finance_category?.detailed ?? null,
     pfc_confidence: t.personal_finance_category?.confidence_level ?? null,
     removed: false,
+  }
+}
+
+// The columns only the person writes: the ones transactionUpsertRow leaves out.
+type Marks = {
+  user_category: string | null
+  reimbursable_amount: number | null
+  reimbursable_note: string | null
+}
+
+// Pending ids per read. They travel in the request URL, about 40 characters each, so 100 keeps it near
+// 4 KB. A first sync can name thousands, and a URL that long is refused, which would stop every sync.
+// 100 rows back is also well under PostgREST's 1,000-row cap.
+const PENDING_IDS_PER_READ = 100
+
+// When a pending transaction posts, Plaid removes it and sends the posted one in `added` under a new
+// transaction_id, naming the pending one in `pending_transaction_id`. Whatever the person set on the
+// pending row would stay on a row every page ignores (#279).
+//
+// Reads those pending rows' marks, keyed by the pending id. Removed or not: the removal may be in this
+// batch, an earlier one, or still to come. The read is the household's own, because the service role
+// is past RLS.
+//
+// It throws on any failure, before the cursor moves, so Plaid sends the batch again. Read as "no
+// pending rows", a failure would strand the marks for good: once the cursor moves past this batch,
+// Plaid never sends the posted transaction again.
+async function readPendingMarks(householdId: string, pendingIds: string[]): Promise<Map<string, Marks>> {
+  const marks = new Map<string, Marks>()
+  for (let i = 0; i < pendingIds.length; i += PENDING_IDS_PER_READ) {
+    const { data, error } = await supabaseAdmin
+      .from('transactions')
+      .select('plaid_transaction_id, user_category, reimbursable_amount, reimbursable_note')
+      .eq('household_id', householdId)
+      .in('plaid_transaction_id', pendingIds.slice(i, i + PENDING_IDS_PER_READ))
+    if (error) throw new Error(`pending-marks read failed: ${error.message}`)
+    // An empty response body comes back as no data and no error. That is a failed read too (#222).
+    if (!data) throw new Error('pending-marks read returned no data and no error')
+    for (const row of data) marks.set(row.plaid_transaction_id, row)
+  }
+  return marks
+}
+
+// Copies a pending row's marks onto the posted row that replaced it. The category is one mark; the
+// reimbursable amount and its note are another, and move together.
+//
+// - A mark already on the posted row wins. The "still empty" test is in each write's own filter, so
+//   a mark the person sets between this sync's read and its write is never written over.
+// - The amount is clamped to the posted charge, which can settle lower than the authorisation
+//   (the same rule as the `modified` path below). The database refuses a mark above the charge.
+// - A posted card payment takes neither (#59, #31): the categorize route refuses a pick on one and
+//   the reimbursable route a mark on an unpicked one, because either re-enters it into the totals.
+//   The pending row may not have looked like a card payment, so the posted row decides.
+async function carryPendingMarks(posted: Transaction, pendingId: string, marks: Marks) {
+  const category = marks.user_category
+  const amount = clampReimbursable(
+    marks.reimbursable_amount === null ? null : Number(marks.reimbursable_amount),
+    posted.amount
+  )
+  if (!category && amount === null) return
+  if (isCardPaymentRow(posted.personal_finance_category?.detailed ?? null)) {
+    console.warn('[plaid] marks not carried to a card payment', { pending: pendingId, posted: posted.transaction_id })
+    return
+  }
+
+  if (category) {
+    const { error } = await supabaseAdmin
+      .from('transactions')
+      .update({ user_category: category })
+      .eq('plaid_transaction_id', posted.transaction_id)
+      .is('user_category', null)
+    if (error) throw new Error(`pending-marks carry failed: ${error.message}`)
+  }
+  if (amount !== null) {
+    const { error } = await supabaseAdmin
+      .from('transactions')
+      .update({ reimbursable_amount: amount, reimbursable_note: marks.reimbursable_note })
+      .eq('plaid_transaction_id', posted.transaction_id)
+      .is('reimbursable_amount', null)
+      .is('reimbursable_note', null)
+    if (error) throw new Error(`pending-marks carry failed: ${error.message}`)
   }
 }
 
@@ -135,20 +216,13 @@ export async function syncAndStore(item: {
     }
   }
 
-  const pendingIds = added.map((t) => t.pending_transaction_id).filter((id): id is string => !!id)
-  const pendingMarks = new Map<
-    string,
-    { user_category: string | null; reimbursable_amount: number | null; reimbursable_note: string | null }
-  >()
-  if (pendingIds.length) {
-    const { data, error } = await supabaseAdmin
-      .from('transactions')
-      .select('plaid_transaction_id, user_category, reimbursable_amount, reimbursable_note')
-      .in('plaid_transaction_id', pendingIds)
-    if (error) throw new Error(`pending-marks read failed: ${error.message}`)
-    if (!data) throw new Error('pending-marks read returned no data and no error')
-    for (const row of data) pendingMarks.set(row.plaid_transaction_id, row)
-  }
+  // A posted transaction that replaces a pending one gets the marks the person set on the pending row
+  // (#279). Read before the upsert, written after it: the posted row has to exist to take them.
+  const posted = added.flatMap((txn) => (txn.pending_transaction_id ? [{ txn, pendingId: txn.pending_transaction_id }] : []))
+  const pendingMarks = await readPendingMarks(
+    item.household_id,
+    posted.map((p) => p.pendingId)
+  )
 
   if (upserts.length) {
     const { error } = await supabaseAdmin
@@ -157,35 +231,11 @@ export async function syncAndStore(item: {
     if (error) throw new Error(`transactions upsert failed: ${error.message}`)
   }
 
-  for (const t of added) {
-    const marks = t.pending_transaction_id ? pendingMarks.get(t.pending_transaction_id) : undefined
-    if (!marks) continue
-    if (isCardPaymentRow(t.personal_finance_category?.detailed ?? null)) {
-      console.warn('[plaid] marks not carried to a card payment', { pending: t.pending_transaction_id, posted: t.transaction_id })
-      continue
-    }
-    if (marks.user_category) {
-      const { error } = await supabaseAdmin
-        .from('transactions')
-        .update({ user_category: marks.user_category })
-        .eq('plaid_transaction_id', t.transaction_id)
-        .is('user_category', null)
-      if (error) throw new Error(`pending-marks carry failed: ${error.message}`)
-    }
-    const amount = clampReimbursable(
-      marks.reimbursable_amount === null ? null : Number(marks.reimbursable_amount),
-      t.amount
-    )
-    if (amount !== null) {
-      const { error } = await supabaseAdmin
-        .from('transactions')
-        .update({ reimbursable_amount: amount, reimbursable_note: marks.reimbursable_note })
-        .eq('plaid_transaction_id', t.transaction_id)
-        .is('reimbursable_amount', null)
-        .is('reimbursable_note', null)
-      if (error) throw new Error(`pending-marks carry failed: ${error.message}`)
-    }
+  for (const { txn, pendingId } of posted) {
+    const marks = pendingMarks.get(pendingId)
+    if (marks) await carryPendingMarks(txn, pendingId, marks)
   }
+
   if (removed.length) {
     const { error } = await supabaseAdmin
       .from('transactions')

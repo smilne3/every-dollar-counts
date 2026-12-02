@@ -26,7 +26,8 @@ import { unknownIfLost } from '@/lib/lost-reply'
 // - write a row the bank removed.
 //
 // It is not the only writer of user_category: app/api/categories/route.ts also writes it in bulk on
-// rename and delete (a delete clears picks), outside these guards (#100).
+// rename and delete (a delete clears picks), outside these guards (#100), and a sync copies a pick
+// from a pending row to the posted row that replaced it (lib/ingest.ts, #279).
 //
 // 404 and 409 mean the picker's row is stale: the transaction is gone, the bank removed it, the
 // category was deleted, or the row changed. CategoryPicker reloads on either, so these say the latest
