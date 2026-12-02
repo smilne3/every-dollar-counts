@@ -5,9 +5,9 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 // - 'member': a row, and its household.
 // - 'none': the read answered, with no row. The account has no household (#172), or, asked about one
 //   household, isn't part of it. Each route answers this with its own refusal.
-// - 'failed': the read never answered: its error, or an empty body, which postgrest-js gives as null
-//   data and no error. Not "no household": the person would be told their account is broken, when
-//   "try again" is the truth (#162, #273). Each route logs it and answers with its own 500.
+// - 'failed': the read failed, with its error, or never answered: an empty body, which postgrest-js
+//   gives as null data and no error. Not "no household": the person would be told their account is
+//   broken, when "try again" is the truth (#162, #273). Each route logs it and answers its own 500.
 export type Membership =
   | { state: 'member'; householdId: string }
   | { state: 'none' }
