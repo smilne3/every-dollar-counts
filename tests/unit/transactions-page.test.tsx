@@ -363,7 +363,8 @@ describe('Transactions page dual layout', () => {
   // Spec §7.4's coverage guard: every transactions read the page resolves carries the embed.
   it('selects each transaction\'s suggestion', async () => {
     await render()
-    expect(selects.transactions?.length).toBeGreaterThan(0)
+    await render({ category: 'Grocery' })
+    expect(selects.transactions?.length).toBeGreaterThan(1)
     for (const cols of selects.transactions) expect(cols).toContain('category_suggestions(')
   })
 
@@ -490,14 +491,15 @@ describe('Transactions page dual layout', () => {
 // every row its SQL filters match. It filtered one page of 200, newest first, so in a busy month the
 // older matches were never read, and nothing on the page said so.
 describe('Transactions category and flow views (#281)', () => {
-  // `n` Food & Drink rows from `start`, seven a day, so dates tie and the id breaks the tie. Ids run
-  // f0000 up, in date order.
-  const foodRows = (n: number, start: string) =>
+  // `n` rows from `start`, seven a day, so dates tie and the id breaks the tie. Ids run f0000 up, in
+  // date order. Food & Drink, unless `over` says otherwise.
+  const foodRows = (n: number, start: string, over: Record<string, unknown> = {}) =>
     Array.from({ length: n }, (_, i) =>
       txn({
         id: `f${String(i).padStart(4, '0')}`,
         date: new Date(Date.parse(`${start}T00:00:00Z`) + Math.floor(i / 7) * 86_400_000).toISOString().slice(0, 10),
         removed: false,
+        ...over,
       })
     )
   const serve = (rows: ReturnType<typeof txn>[]) => {
@@ -525,6 +527,106 @@ describe('Transactions category and flow views (#281)', () => {
   it("lists a category's only row in a month of more than 200, though it is the oldest", async () => {
     serve(BUSY_AUGUST)
     expect(await listed({ category: 'Grocery', month: '2026-08' })).toEqual(['grocery-aug'])
+  })
+
+  describe('flow', () => {
+    const PAY = { merchant_name: 'Acme Payroll', amount: -3000, pfc_primary: 'INCOME' }
+    beforeEach(() => {
+      results.categories = {
+        data: [FOOD, GROCERY, { id: 'c-income', name: 'Income', pfc_primary: 'INCOME', sort_order: 2 }],
+        error: null,
+      }
+    })
+
+    it("lists Money in's only row in a month of more than 200, though it is the oldest", async () => {
+      serve([...foodRows(210, '2026-08-02'), txn({ id: 'pay-aug', date: '2026-08-01', removed: false, ...PAY })])
+      expect(await listed({ flow: 'in', month: '2026-08' })).toEqual(['pay-aug'])
+    })
+
+    it("lists Money out's only row in a month of more than 200, though it is the oldest", async () => {
+      serve([...foodRows(210, '2026-08-02', PAY), txn({ id: 'spend-aug', date: '2026-08-01', removed: false })])
+      expect(await listed({ flow: 'out', month: '2026-08' })).toEqual(['spend-aug'])
+    })
+  })
+
+  // Only a typed URL reaches this today, but a category picker will (#282). 1,050 rows, so the read
+  // also has to page past PostgREST's 1,000-row cap.
+  it("lists a category's only row with no month, though it is older than the newest 200", async () => {
+    serve([...foodRows(1050, '2026-03-01'), txn({ id: 'grocery-feb', date: '2026-02-27', user_category: 'Grocery', removed: false })])
+    expect(await listed({ category: 'Grocery' })).toEqual(['grocery-feb'])
+  })
+
+  // The words above the list, and whether it pages.
+  const countLabel = (tree: unknown) =>
+    walk(tree).find((d) => d.el.type === 'p' && d.el.props?.className === 'text-xs text-faint')?.el.props?.children
+  const pages = (tree: unknown) =>
+    ['← Newer', 'Older →'].flatMap((text) => {
+      try {
+        return [[text, controlWithText(tree, text).props.href]]
+      } catch {
+        return []
+      }
+    })
+
+  it('counts every row it lists, and shows them all on one page', async () => {
+    serve(BUSY_AUGUST)
+    const tree = await render({ category: 'Food & Drink', month: '2026-08' })
+    expect(walk(tree).filter((d) => d.el.type === TransactionRow)).toHaveLength(210)
+    expect(countLabel(tree)).toBe('Showing 210 transactions')
+    expect(pages(tree)).toEqual([])
+  })
+
+  it('lists newest first, by date and then id', async () => {
+    serve(BUSY_AUGUST)
+    const keys = await listed({ category: 'Food & Drink', month: '2026-08' })
+    expect(keys.slice(0, 3)).toEqual(['f0209', 'f0208', 'f0207'])
+    expect(keys.at(-1)).toBe('f0000')
+  })
+
+  // The plain list is unchanged: 200 a page, counted against every row that matches.
+  it('still pages the plain list 200 at a time', async () => {
+    serve(foodRows(450, '2026-03-01'))
+    const first = await render()
+    expect(walk(first).filter((d) => d.el.type === TransactionRow)).toHaveLength(200)
+    expect(countLabel(first)).toBe('Showing 1–200 of 450')
+    expect(pages(first)).toEqual([['Older →', '/transactions?page=2']])
+    const last = await render({ page: '3' })
+    const keys = walk(last).filter((d) => d.el.type === TransactionRow).map((d) => d.el.key)
+    expect([keys.length, keys[0], keys.at(-1)]).toEqual([50, 'f0049', 'f0000'])
+    expect(countLabel(last)).toBe('Showing 401–450 of 450')
+    expect(pages(last)).toEqual([['← Newer', '/transactions?page=2']])
+  })
+
+  // Search and account narrow the read in SQL with a category on, as month does above. Safeway is
+  // Grocery through SAFEWAY_RULE; grocery-acc2 is a pick on another account.
+  describe('with a search or an account', () => {
+    beforeEach(() =>
+      serve([
+        ...BUSY_AUGUST,
+        txn({ id: 'safeway-aug', date: '2026-08-10', name: 'SAFEWAY 0042', merchant_name: 'Safeway', removed: false }),
+        txn({ id: 'grocery-acc2', date: '2026-08-20', user_category: 'Grocery', account_id: 'acc-2', removed: false }),
+      ])
+    )
+
+    it('lists only the rows the search matches', async () => {
+      expect(await listed({ category: 'Grocery', month: '2026-08', q: 'safeway' })).toEqual(['safeway-aug'])
+    })
+
+    it("lists only the account's rows", async () => {
+      expect(await listed({ category: 'Grocery', month: '2026-08', account: 'acc-2' })).toEqual(['grocery-acc2'])
+    })
+  })
+
+  // #46: a failed read is not an empty category. Nor is an answer with no data and no error (#222).
+  it('fails loudly when the read fails', async () => {
+    results.transactions = { data: null, error: { message: 'statement timeout' } }
+    await expect(render({ category: 'Grocery', month: '2026-08' })).rejects.toThrow(
+      'could not read transactions: statement timeout'
+    )
+    results.transactions = { data: null, error: null }
+    await expect(render({ flow: 'out' })).rejects.toThrow(
+      'could not read transactions: read returned no data and no error'
+    )
   })
 })
 
