@@ -6,9 +6,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 // to the row. None may carry the database's words.
 //
 // The stand-ins are strict, as in tests/unit/reimbursable-route.test.ts (#101):
-// - the membership read resolves only through .limit(1).maybeSingle(), and the item read only
-//   through .eq().maybeSingle(), so .single(), which errors on no row and would turn "not found"
-//   into a failed read, cannot pass;
+// - the membership read answers through .limit(1) as PostgREST sends it, rows or null data for an
+//   empty body (tests/stubs/rows-read.ts), and the item read resolves only through .eq().maybeSingle(),
+//   so .single(), which errors on no row and would turn "not found" into a failed read, cannot pass;
 // - the item read matches on the column and value it is given and returns only the columns asked
 //   for, so reading the wrong row, or too few columns, starves the checks that follow;
 // - the delete resolves only once narrowed, and records how, so a delete of the wrong row cannot
@@ -28,6 +28,7 @@ vi.mock('@/lib/crypto', () => ({ decrypt }))
 import { AuthRetryableFetchError, type AuthError } from '@supabase/supabase-js'
 import { POST } from '@/app/api/plaid/remove-item/route'
 import { GATEWAY_502, NO_ANSWER, REFUSED_5XX } from '../stubs/no-answer'
+import { rowsRead } from '../stubs/rows-read'
 import { answerOf, UNKNOWN_ANSWER } from './helpers/route-answers'
 
 type Row = Record<string, unknown>
@@ -51,7 +52,7 @@ function project(row: Row | null, columns: string): Row | null {
 function makeStandIns({
   user = { id: 'user-1' } as { id: string } | null,
   authError = null as AuthError | null,
-  membership = { data: { household_id: 'hh-1' } as Row | null, error: null as DbError },
+  membership = { data: [{ household_id: 'hh-1' }] as Row[] | null, error: null as DbError },
   item = ITEM as Row | null,
   readError = null as DbError,
   deleteError = null as DbError,
@@ -70,7 +71,7 @@ function makeStandIns({
           return {
             limit: (n: number) => {
               calls.membership.push(['limit', n])
-              return { maybeSingle: () => Promise.resolve(membership) }
+              return rowsRead(membership)
             },
           }
         },
@@ -181,8 +182,21 @@ describe('POST /api/plaid/remove-item: before Plaid is asked, the bank is still 
     expect(calls.deletes).toHaveLength(0)
   })
 
+  // #273: an empty body is no answer, not "no household". Taken for one, the person was told their
+  // account isn't part of a household, when trying again was the truth.
+  it('answers 500, not 403, when the membership read returns no data and no error, logs it and removes nothing', async () => {
+    const calls = makeStandIns({ membership: { data: null, error: null } })
+    const res = await disconnect()
+    expect(res.status).toBe(500)
+    expect(await errorOf(res)).toBe(NOT_DISCONNECTED)
+    expect(logs).toContainEqual(['[plaid] remove-item membership read failed', { message: 'read returned no data and no error' }])
+    expect(itemRemove).not.toHaveBeenCalled()
+    expect(calls.reads).toHaveLength(0)
+    expect(calls.deletes).toHaveLength(0)
+  })
+
   it('answers 403 in words when the account has no household', async () => {
-    makeStandIns({ membership: { data: null, error: null } })
+    makeStandIns({ membership: { data: [], error: null } })
     const res = await disconnect()
     expect(res.status).toBe(403)
     expect(await errorOf(res)).toBe("Your account isn't part of a household.")

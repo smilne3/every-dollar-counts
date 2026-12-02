@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { isAuthRetryableFetchError } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/server'
+import { readMembership } from '@/lib/membership'
 import { supabaseAdmin } from '@/lib/supabase/admin'
 import { decrypt } from '@/lib/crypto'
 import { plaidEnv } from '@/lib/plaid'
@@ -37,17 +38,13 @@ export async function POST(req: Request) {
   }
   if (!user) return fail(401, 'Your session ended. Sign in again.')
 
-  const { data: membership, error: mError } = await supabase
-    .from('memberships')
-    .select('household_id')
-    .limit(1)
-    .maybeSingle()
-  // A failed read is not "no household" (#46).
-  if (mError) {
-    console.error('[plaid] reconnect membership read failed', { code: mError.code, message: mError.message })
+  const membership = await readMembership(supabase)
+  // A failed read is not "no household" (#46), nor is one that never answered (#273).
+  if (membership.state === 'failed') {
+    console.error('[plaid] reconnect membership read failed', { code: membership.error.code, message: membership.error.message })
     return fail(500, NOT_FINISHED)
   }
-  if (!membership) return fail(403, "Your account isn't part of a household.")
+  if (membership.state === 'none') return fail(403, "Your account isn't part of a household.")
 
   const { data: item, error: itemError } = await supabaseAdmin
     .from('plaid_items')
@@ -59,7 +56,7 @@ export async function POST(req: Request) {
     console.error('[plaid] reconnect read failed', { itemId, code: itemError.code, message: itemError.message })
     return fail(500, NOT_FINISHED)
   }
-  if (!item || item.household_id !== membership.household_id) {
+  if (!item || item.household_id !== membership.householdId) {
     return fail(404, "That bank isn't connected any more.")
   }
   if (item.plaid_env !== plaidEnv) {

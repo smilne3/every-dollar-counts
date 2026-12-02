@@ -6,7 +6,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 // words. The environment guard has its own suite, tests/unit/exchange-public-token-env.test.ts.
 //
 // The stand-ins are strict, as in tests/unit/reimbursable-route.test.ts (#101):
-// - the membership read resolves only through .limit(1).maybeSingle();
+// - the membership read answers through .limit(1) as PostgREST sends it, rows or null data for an
+//   empty body (tests/stubs/rows-read.ts);
 // - each insert resolves only through .select('id').single(), records the row it was given, and
 //   takes the next of the test's results, so it can get what postgrest-js gives a request lost in
 //   flight (#173). An insert past the last result throws, so a route that retries more than it is
@@ -48,6 +49,7 @@ import { AxiosError } from 'axios'
 import { POST, maxDuration } from '@/app/api/plaid/exchange-public-token/route'
 import { EXCHANGE_TIMEOUT_MS } from '@/components/plaid-link-context'
 import { GATEWAY_502, NO_ANSWER, REFUSED_5XX } from '../stubs/no-answer'
+import { rowsRead } from '../stubs/rows-read'
 
 type Row = Record<string, unknown>
 type DbError = { code?: string; message: string } | null
@@ -63,7 +65,7 @@ const DUPLICATE = {
 function makeStandIns({
   user = { id: 'user-1' } as { id: string } | null,
   authError = null as AuthError | null,
-  membership = { data: { household_id: 'hh-1' } as Row | null, error: null as DbError },
+  membership = { data: [{ household_id: 'hh-1' }] as Row[] | null, error: null as DbError },
   // The inserts' results, first to last.
   inserts = [STORED('row-1')] as unknown[],
   // The stored row, as a read by its item_id finds it.
@@ -78,7 +80,7 @@ function makeStandIns({
       return {
         select: (cols: string) => {
           if (cols !== 'household_id') throw new Error(`unexpected columns ${cols}`)
-          return { limit: (n: number) => (n === 1 ? { maybeSingle: () => Promise.resolve(membership) } : {}) }
+          return { limit: (n: number) => (n === 1 ? rowsRead(membership) : {}) }
         },
       }
     },
@@ -190,8 +192,21 @@ describe('POST /api/plaid/exchange-public-token: before the exchange', () => {
     expect(itemPublicTokenExchange).not.toHaveBeenCalled()
   })
 
+  // #273: an empty body is no answer, not "no household". Taken for one, a bank Link had just
+  // connected looked as if it had failed for good, when trying again was the truth.
+  it('answers 500, not 403, when the membership read returns no data and no error, logs it, and exchanges nothing', async () => {
+    const calls = makeStandIns({ membership: { data: null, error: null } })
+    const res = await link()
+    expect(res.status).toBe(500)
+    expect(await errorOf(res)).toBe(NOT_FINISHED)
+    expect(logs).toContainEqual(['[plaid] exchange membership read failed', { message: 'read returned no data and no error' }])
+    expect(itemPublicTokenExchange).not.toHaveBeenCalled()
+    expect(recordSlotUsed).not.toHaveBeenCalled()
+    expect(calls.inserts).toHaveLength(0)
+  })
+
   it('answers 403 in words when the account has no household', async () => {
-    makeStandIns({ membership: { data: null, error: null } })
+    makeStandIns({ membership: { data: [], error: null } })
     const res = await link()
     expect(res.status).toBe(403)
     expect(await errorOf(res)).toBe("Your account isn't part of a household.")

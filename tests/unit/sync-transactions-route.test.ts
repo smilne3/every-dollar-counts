@@ -5,7 +5,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 // sync of nothing (#46, #119): every count would be 0.
 //
 // The stand-ins are strict, as in tests/unit/budgets-route.test.ts (#101):
-// - the membership read resolves only through .limit(1).maybeSingle();
+// - the membership read answers through .limit(1) as PostgREST sends it, rows or null data for an
+//   empty body (tests/stubs/rows-read.ts);
 // - the banks read resolves only once narrowed twice, returns only the rows both filters match and
 //   only the columns asked for, so a read of another household's banks, or another environment's,
 //   cannot pass;
@@ -34,6 +35,7 @@ import { AuthRetryableFetchError, type AuthError } from '@supabase/supabase-js'
 import { AxiosError } from 'axios'
 import { POST } from '@/app/api/plaid/sync-transactions/route'
 import { NO_ANSWER } from '../stubs/no-answer'
+import { rowsRead } from '../stubs/rows-read'
 import { EnvMismatchError } from '@/lib/app-env'
 
 type Row = Record<string, unknown>
@@ -60,7 +62,7 @@ function project(row: Row, columns: string): Row {
 function makeStandIns({
   user = { id: 'user-1' } as { id: string } | null,
   authError = null as AuthError | null,
-  membership = { data: { household_id: 'hh-1' } as Row | null, error: null as DbError },
+  membership = { data: [{ household_id: 'hh-1' }] as Row[] | null, error: null as DbError },
   rows = [bank()] as Row[],
   readError = null as DbError,
   writeError = null as DbError,
@@ -76,7 +78,7 @@ function makeStandIns({
       return {
         select: (cols: string) => {
           if (cols !== 'household_id') throw new Error(`unexpected columns ${cols}`)
-          return { limit: (n: number) => (n === 1 ? { maybeSingle: () => Promise.resolve(membership) } : {}) }
+          return { limit: (n: number) => (n === 1 ? rowsRead(membership) : {}) }
         },
       }
     },
@@ -167,8 +169,21 @@ describe('POST /api/plaid/sync-transactions: sign-in and household', () => {
     expect(storeAccounts).not.toHaveBeenCalled()
   })
 
+  // #273: an empty body is no answer, not "no household". Taken for one, the person was told their
+  // account isn't part of a household, when pressing Refresh again was the truth.
+  it('answers 500, not 403, when the membership read returns no data and no error, logs it, and syncs nothing', async () => {
+    const calls = makeStandIns({ membership: { data: null, error: null } })
+    const res = await refresh()
+    expect(res.status).toBe(500)
+    expect(await errorOf(res)).toBe(TRY_AGAIN)
+    expect(logs).toContainEqual(['[plaid] sync membership read failed', { message: 'read returned no data and no error' }])
+    expect(calls.reads).toHaveLength(0)
+    expect(storeAccounts).not.toHaveBeenCalled()
+    expect(afterFns).toHaveLength(0)
+  })
+
   it('answers 403 in words when the account has no household', async () => {
-    makeStandIns({ membership: { data: null, error: null } })
+    makeStandIns({ membership: { data: [], error: null } })
     const res = await refresh()
     expect(res.status).toBe(403)
     expect(await errorOf(res)).toBe("Your account isn't part of a household.")

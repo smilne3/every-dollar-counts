@@ -1,6 +1,7 @@
 import { NextResponse, after } from 'next/server'
 import { isAuthRetryableFetchError } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/server'
+import { readMembership } from '@/lib/membership'
 import { supabaseAdmin } from '@/lib/supabase/admin'
 import { decrypt } from '@/lib/crypto'
 import { plaidEnv } from '@/lib/plaid'
@@ -43,18 +44,14 @@ export async function POST() {
   }
   if (!user) return fail(401, 'Your session ended. Sign in again.')
 
-  const { data: membership, error: mError } = await supabase
-    .from('memberships')
-    .select('household_id')
-    .limit(1)
-    .maybeSingle()
-  // A failed read is not "no household" (#46).
-  if (mError) {
-    console.error('[plaid] sync membership read failed', { code: mError.code, message: mError.message })
+  const membership = await readMembership(supabase)
+  // A failed read is not "no household" (#46), nor is one that never answered (#273).
+  if (membership.state === 'failed') {
+    console.error('[plaid] sync membership read failed', { code: membership.error.code, message: membership.error.message })
     return fail(500, TRY_AGAIN)
   }
-  if (!membership) return fail(403, "Your account isn't part of a household.")
-  const household_id = membership.household_id
+  if (membership.state === 'none') return fail(403, "Your account isn't part of a household.")
+  const household_id = membership.householdId
 
   // Only items belonging to THIS Plaid environment. All environments share one database, so a
   // sandbox item linked from a laptop after go-live would otherwise be looped here, fail with

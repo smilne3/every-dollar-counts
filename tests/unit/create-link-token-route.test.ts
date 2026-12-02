@@ -6,8 +6,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 // the database's words.
 //
 // The stand-ins are strict, as in tests/unit/reimbursable-route.test.ts (#101): the membership read
-// resolves only through .limit(1).maybeSingle(), and the bank read only through .eq().maybeSingle(),
-// matching on the column and value given and returning only the columns asked for.
+// answers through .limit(1) as PostgREST sends it, rows or null data for an empty body
+// (tests/stubs/rows-read.ts), and the bank read resolves only through .eq().maybeSingle(), matching
+// on the column and value given and returning only the columns asked for.
 const { createClient, adminFrom, linkTokenCreate, decrypt, assertEnvMatchesDatabase } = vi.hoisted(() => ({
   createClient: vi.fn(),
   adminFrom: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock('@/lib/app-env', async (importOriginal) => ({
 
 import { AuthRetryableFetchError, type AuthError } from '@supabase/supabase-js'
 import { POST } from '@/app/api/plaid/create-link-token/route'
+import { rowsRead } from '../stubs/rows-read'
 
 type Row = Record<string, unknown>
 type DbError = { code?: string; message: string } | null
@@ -43,7 +45,7 @@ function project(row: Row | null, columns: string): Row | null {
 function makeStandIns({
   user = { id: 'user-1' } as { id: string } | null,
   authError = null as AuthError | null,
-  membership = { data: { household_id: 'hh-1' } as Row | null, error: null as DbError },
+  membership = { data: [{ household_id: 'hh-1' }] as Row[] | null, error: null as DbError },
   item = ITEM as Row | null,
   readError = null as DbError,
 } = {}) {
@@ -56,7 +58,7 @@ function makeStandIns({
       return {
         select: (cols: string) => {
           if (cols !== 'household_id') throw new Error(`unexpected columns ${cols}`)
-          return { limit: (n: number) => (n === 1 ? { maybeSingle: () => Promise.resolve(membership) } : {}) }
+          return { limit: (n: number) => (n === 1 ? rowsRead(membership) : {}) }
         },
       }
     },
@@ -134,8 +136,20 @@ describe('POST /api/plaid/create-link-token: sign-in and household', () => {
     expect(linkTokenCreate).not.toHaveBeenCalled()
   })
 
-  it('answers 403 in words when the account has no household', async () => {
+  // #273: an empty body is no answer, not "no household". Taken for one, the person was told their
+  // account isn't part of a household, when trying again was the truth.
+  it('answers 500, not 403, when the membership read returns no data and no error, logs it, and asks Plaid nothing', async () => {
     makeStandIns({ membership: { data: null, error: null } })
+    const res = await add()
+    expect(res.status).toBe(500)
+    expect(await errorOf(res)).toBe(NOT_STARTED)
+    expect(logs).toContainEqual(['[plaid] link token membership read failed', { message: 'read returned no data and no error' }])
+    expect(linkTokenCreate).not.toHaveBeenCalled()
+    expect(assertEnvMatchesDatabase).not.toHaveBeenCalled()
+  })
+
+  it('answers 403 in words when the account has no household', async () => {
+    makeStandIns({ membership: { data: [], error: null } })
     const res = await add()
     expect(res.status).toBe(403)
     expect(await errorOf(res)).toBe("Your account isn't part of a household.")
