@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { isAuthRetryableFetchError } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/server'
+import { readMembership } from '@/lib/membership'
 import { supabaseAdmin } from '@/lib/supabase/admin'
 import { decrypt } from '@/lib/crypto'
 import { plaidClient, plaidEnv } from '@/lib/plaid'
@@ -37,17 +38,13 @@ export async function POST(req: Request) {
     return fail(503, NOT_DISCONNECTED)
   }
   if (!user) return fail(401, 'Your session ended. Sign in again.')
-  const { data: membership, error: mError } = await supabase
-    .from('memberships')
-    .select('household_id')
-    .limit(1)
-    .maybeSingle()
-  // A failed read is not "no household" (#46).
-  if (mError) {
-    console.error('[plaid] remove-item membership read failed', { code: mError.code, message: mError.message })
+  const membership = await readMembership(supabase)
+  // A failed read is not "no household" (#46), nor is one that never answered (#273).
+  if (membership.state === 'failed') {
+    console.error('[plaid] remove-item membership read failed', { code: membership.error.code, message: membership.error.message })
     return fail(500, NOT_DISCONNECTED)
   }
-  if (!membership) return fail(403, "Your account isn't part of a household.")
+  if (membership.state === 'none') return fail(403, "Your account isn't part of a household.")
 
   const { data: item, error: itemError } = await supabaseAdmin
     .from('plaid_items')
@@ -61,7 +58,7 @@ export async function POST(req: Request) {
   }
   // Disconnected already, from this phone or the other one. BankList reloads on a 404, so it drops
   // off the list.
-  if (!item || item.household_id !== membership.household_id) {
+  if (!item || item.household_id !== membership.householdId) {
     return fail(404, "That bank isn't connected any more.")
   }
   // Refuse across environments, like reconnect and create-link-token do (#23). Without this the

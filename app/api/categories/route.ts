@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { checkSignIn } from '@/lib/auth-check'
+import { readMembership } from '@/lib/membership'
 import { assertEnvMatchesDatabase, envGuardResponse } from '@/lib/app-env'
 import { refusedCategoryName } from '@/lib/category-names'
 import { unknownIfLost } from '@/lib/lost-reply'
@@ -114,9 +115,10 @@ export async function POST(req: Request) {
   const supabase = await createClient()
   const refused = refusedName(clean) ?? (await refusedSignIn(supabase, TRY_AGAIN)) ?? (await refusedEnvironment('added'))
   if (refused) return refused
-  const { data: m, error: mError } = await supabase.from('memberships').select('household_id').limit(1).maybeSingle()
-  if (mError) return failedRead('the household', mError, TRY_AGAIN)
-  if (!m) return NextResponse.json({ error: "Your account isn't part of a household." }, { status: 403 })
+  // An empty reply is a failed read too, not "isn't part of a household" (#273).
+  const m = await readMembership(supabase)
+  if (m.state === 'failed') return failedRead('the household', m.error, TRY_AGAIN)
+  if (m.state === 'none') return NextResponse.json({ error: "Your account isn't part of a household." }, { status: 403 })
 
   // A new category goes last. Read as a list, not with maybeSingle: that turns an empty reply into no
   // row as well as an empty list, so a failed read would still save the category at 1. Only an
@@ -132,7 +134,7 @@ export async function POST(req: Request) {
 
   const { error, status } = await supabase
     .from('categories')
-    .insert({ household_id: m.household_id, name: clean, pfc_primary: null, sort_order })
+    .insert({ household_id: m.householdId, name: clean, pfc_primary: null, sort_order })
   // Names are unique per household, so adding one again after a lost reply can't make two. If the
   // first landed, the second is answered as a name that's taken.
   if (error) return failedWrite('add the category', status, error, TRY_AGAIN)

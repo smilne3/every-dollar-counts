@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { isAuthRetryableFetchError } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/server'
+import { readMembership } from '@/lib/membership'
 import { unknownIfLost } from '@/lib/lost-reply'
 
 // Add an email to the household's invite allowlist. They join on their first
@@ -35,18 +36,14 @@ export async function POST(req: Request) {
   if (!user) return fail(401, 'Your session ended. Sign in again.')
 
   // 3. Verify the caller belongs to this household (RLS-scoped read: a caller sees only their own
-  //    memberships). A failed read is not "not your household" (#162).
-  const { data: mine, error: mError } = await supabase
-    .from('memberships')
-    .select('household_id')
-    .eq('household_id', household_id)
-    .limit(1)
-    .maybeSingle()
-  if (mError) {
-    console.error('[household/invite] membership read failed', { household_id, code: mError.code, message: mError.message })
+  //    memberships). A failed read is not "not your household" (#162), nor is one that never
+  //    answered (#273).
+  const mine = await readMembership(supabase, household_id)
+  if (mine.state === 'failed') {
+    console.error('[household/invite] membership read failed', { household_id, code: mine.error.code, message: mine.error.message })
     return fail(500, TRY_AGAIN)
   }
-  if (!mine) return fail(403, "Your account isn't part of this household.")
+  if (mine.state === 'none') return fail(403, "Your account isn't part of this household.")
 
   // 4. Write. An upsert that RLS refuses errors rather than matching nothing, so there is no count
   //    to check (see app/api/manual-assets/route.ts). One the database never answered may have

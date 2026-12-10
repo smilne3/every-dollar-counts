@@ -5,7 +5,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 // was missed. Its words are shown as they stand, and none may carry the database's.
 //
 // The stand-ins are strict, as in tests/unit/reimbursable-route.test.ts (#101): the membership read
-// resolves only through .limit(1).maybeSingle(); the bank read only through .eq().maybeSingle(),
+// answers through .limit(1) as PostgREST sends it, rows or null data for an empty body
+// (tests/stubs/rows-read.ts); the bank read resolves only through .eq().maybeSingle(),
 // matching on the value given and returning only the columns asked for; and the status write only
 // once narrowed, recording how. The status write can get a reply of the test's: a request lost in
 // flight, as postgrest-js reports it, or a 5xx refusal (#173).
@@ -32,6 +33,7 @@ import { AuthRetryableFetchError, type AuthError } from '@supabase/supabase-js'
 import { EnvMismatchError } from '@/lib/app-env'
 import { POST } from '@/app/api/plaid/reconnect/route'
 import { NO_ANSWER, REFUSED_5XX } from '../stubs/no-answer'
+import { rowsRead } from '../stubs/rows-read'
 import { answerOf, UNKNOWN_ANSWER } from './helpers/route-answers'
 
 type Row = Record<string, unknown>
@@ -57,7 +59,7 @@ function project(row: Row | null, columns: string): Row | null {
 function makeStandIns({
   user = { id: 'user-1' } as { id: string } | null,
   authError = null as AuthError | null,
-  membership = { data: { household_id: 'hh-1' } as Row | null, error: null as DbError },
+  membership = { data: [{ household_id: 'hh-1' }] as Row[] | null, error: null as DbError },
   item = ITEM as Row | null,
   readError = null as DbError,
   writeError = null as DbError,
@@ -73,7 +75,7 @@ function makeStandIns({
       return {
         select: (cols: string) => {
           if (cols !== 'household_id') throw new Error(`unexpected columns ${cols}`)
-          return { limit: (n: number) => (n === 1 ? { maybeSingle: () => Promise.resolve(membership) } : {}) }
+          return { limit: (n: number) => (n === 1 ? rowsRead(membership) : {}) }
         },
       }
     },
@@ -171,8 +173,21 @@ describe('POST /api/plaid/reconnect: sign-in, household and the bank', () => {
     expect(calls.writes).toHaveLength(0)
   })
 
+  // #273: an empty body is no answer, not "no household". Taken for one, the person was told their
+  // account isn't part of a household, when pressing Reconnect again was the truth.
+  it('answers 500, not 403, when the membership read returns no data and no error, logs it, and changes nothing', async () => {
+    const calls = makeStandIns({ membership: { data: null, error: null } })
+    const res = await reconnect()
+    expect(res.status).toBe(500)
+    expect(await errorOf(res)).toBe(NOT_FINISHED)
+    expect(logs).toContainEqual(['[plaid] reconnect membership read failed', { message: 'read returned no data and no error' }])
+    expect(calls.reads).toHaveLength(0)
+    expect(calls.writes).toHaveLength(0)
+    expect(storeAccounts).not.toHaveBeenCalled()
+  })
+
   it('answers 403 in words when the account has no household', async () => {
-    makeStandIns({ membership: { data: null, error: null } })
+    makeStandIns({ membership: { data: [], error: null } })
     const res = await reconnect()
     expect(res.status).toBe(403)
     expect(await errorOf(res)).toBe("Your account isn't part of a household.")

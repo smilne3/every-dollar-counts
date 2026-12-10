@@ -2,7 +2,11 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 
 // vi.hoisted for the same reason as tests/unit/manual-assets-env.test.ts: the static page import
 // below is linked before this file's body runs, firing the mock factory.
-const { results, calls, selects } = vi.hoisted(() => ({
+const { results, calls, selects, gates, started } = vi.hoisted(() => ({
+  // A read waits for its gate, if a test set one, so a test can hold it and see what else starts
+  // meanwhile (#226). `started` is the order the reads were sent in.
+  gates: {} as Record<string, Promise<void> | undefined>,
+  started: [] as string[],
   // Every `.select()` the page sends, per table, so a test can pin the suggestion embed (§7.4).
   selects: {} as Record<string, string[]>,
   results: {} as Record<string, { data: unknown; error: { message: string } | null }>,
@@ -35,13 +39,15 @@ const chainFor = (table: string) => {
     calls.lte.push(v)
     return chain
   }
-  // maybeSingle only. Null data and no error is its answer for no row; .single() makes no row an
-  // error (PGRST116), which a stand-in answering null would hide (#172).
-  chain.maybeSingle = async () => results[table] ?? { data: null, error: null }
-  chain.then = (resolve: (v: unknown) => unknown) =>
-    Promise.resolve(
-      afterCursor ? { data: [], error: null } : (results[table] ?? { data: [], error: null })
-    ).then(resolve)
+  // No .maybeSingle() or .single(): this page reads its one-row answers as rows, since maybeSingle
+  // answers an empty body as it answers no row (#222), and .single() makes no row an error (#172).
+  // A read that went back to either fails here, instead of being handed the rows as one row.
+  chain.then = (resolve: (v: unknown) => unknown) => {
+    if (!afterCursor) started.push(table)
+    return Promise.resolve(gates[table])
+      .then(() => (afterCursor ? { data: [], error: null } : (results[table] ?? { data: [], error: null })))
+      .then(resolve)
+  }
   return chain
 }
 
@@ -58,6 +64,7 @@ vi.mock('@/lib/supabase/admin', async () => {
     supabaseAdmin: {
       from: (table: string) => {
         if (table !== 'plaid_items') throw new Error(`trends page read ${table} through the service-role client`)
+        started.push('plaid_items')
         return plaidItemsQuery(results.plaid_items ?? { data: [], error: null })
       },
     },
@@ -75,6 +82,8 @@ vi.mock('@/lib/category-context', async (importOriginal) => {
   return {
     ...actual,
     fetchCategoryContext: async () => {
+      started.push('categories')
+      await gates.categories
       const c = results.categories ?? { data: [], error: null }
       if (c.error) throw new Error(`could not read categories: ${c.error.message}`)
       const r = results.category_rules ?? { data: [], error: null }
@@ -96,6 +105,7 @@ import { Card } from '@/components/ui/Card'
 import { PageHeader } from '@/components/ui/PageHeader'
 import { catalogFingerprint } from '@/lib/category-rules'
 import { sug } from './helpers/category-context'
+import { SUGGESTION_EMBED } from '@/lib/category-context'
 import { blocks, bannerText } from './helpers/banner'
 import { storedItem, FOREIGN_ITEMS } from '../stubs/plaid-items'
 
@@ -109,12 +119,14 @@ beforeEach(() => {
   results.categories = ok
   results.category_rules = ok
   results.transactions = ok
-  results.households = { data: { timezone: 'America/New_York' }, error: null }
-  results.memberships = { data: { household_id: 'hh-1' }, error: null }
+  results.households = { data: [{ timezone: 'America/New_York' }], error: null }
+  results.memberships = { data: [{ household_id: 'hh-1' }], error: null }
   results.plaid_items = ok
   calls.gte = []
   calls.lte = []
   for (const k of Object.keys(selects)) delete selects[k]
+  for (const k of Object.keys(gates)) delete gates[k]
+  started.length = 0
   vi.unstubAllEnvs()
 })
 
@@ -124,6 +136,55 @@ afterEach(() => {
 })
 
 // The dashboard's banner, above last month's spending and the month before's (#135).
+// #226: each read starts as soon as what it needs is known. The categories need nothing, the months'
+// transactions only the timezone, the banks only the household.
+describe('Trends reads start together (#226)', () => {
+  function hold() {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    return { gate, release }
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10))
+
+  it('starts the categories while the household is still being read', async () => {
+    const timezone = hold()
+    const membership = hold()
+    gates.households = timezone.gate
+    gates.memberships = membership.gate
+    const page = TrendsPage()
+    await settle()
+    expect(started).toEqual(expect.arrayContaining(['households', 'memberships', 'categories']))
+    expect(started).not.toContain('transactions')
+    expect(started).not.toContain('plaid_items')
+    timezone.release()
+    membership.release()
+    await page
+  })
+
+  it("starts the months' transactions once the timezone is known, without waiting for the household", async () => {
+    const membership = hold()
+    gates.memberships = membership.gate
+    const page = TrendsPage()
+    await settle()
+    expect(started).toContain('transactions')
+    expect(started).not.toContain('plaid_items')
+    membership.release()
+    await page
+    expect(started).toContain('plaid_items')
+  })
+
+  it('fails at once when the categories cannot be read, with the household still held', async () => {
+    const timezone = hold()
+    const membership = hold()
+    gates.households = timezone.gate
+    gates.memberships = membership.gate
+    results.categories = { data: null, error: { message: 'boom' } }
+    await expect(TrendsPage()).rejects.toThrow('could not read categories: boom')
+    timezone.release()
+    membership.release()
+  })
+})
+
 describe('Trends banks (#135)', () => {
   it("warns that a bank isn't syncing, first, above the header", async () => {
     results.plaid_items = {
@@ -163,11 +224,18 @@ describe('Trends banks (#135)', () => {
     await expect(TrendsPage()).rejects.toThrow(/could not read your household: permission denied/)
   })
 
+  // #222: an empty body is no answer, not "no household". Read as no household, the page would read
+  // no banks, and a bank that isn't syncing would raise no banner.
+  it('fails loudly when the household read returns no data and no error, rather than reading no banks', async () => {
+    results.memberships = { data: null, error: null }
+    await expect(TrendsPage()).rejects.toThrow('could not read your household: read returned no data and no error')
+  })
+
   // #172: an account with no membership, which sign-in lets through when it can't read the membership
   // (lib/access.ts), has no household, so no banks. The page renders, as it did before it read
   // banks, and reads none: the read is set to fail here, so reading it would throw.
   it('renders for an account with no household, reading no banks', async () => {
-    results.memberships = { data: null, error: null }
+    results.memberships = { data: [], error: null }
     results.plaid_items = { data: null, error: { message: 'read for no household' } }
     expect(bannerText(await TrendsPage())).toBe('')
   })
@@ -203,13 +271,20 @@ describe('Trends month window', () => {
   it('honours the household\'s stored zone, not the server\'s', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-09-01T00:10:00Z')) // 8:10pm on 31 August in New York
-    results.households = { data: { timezone: 'America/New_York' }, error: null }
+    results.households = { data: [{ timezone: 'America/New_York' }], error: null }
     await TrendsPage()
     expect(calls.gte).toContain('2026-06-01')
     expect(calls.lte).toContain('2026-07-31')
     // Under 'UTC' these would instead be '2026-07-01' and '2026-08-31' — a whole month later.
     expect(calls.gte).not.toContain('2026-07-01')
     expect(calls.lte).not.toContain('2026-08-31')
+  })
+
+  // #222: an empty body is no answer, not "no zone set". As the default zone it would pick the
+  // months charted, the same confident wrong answer as a failed read.
+  it('fails loudly when the time zone read returns no data and no error', async () => {
+    results.households = { data: null, error: null }
+    await expect(TrendsPage()).rejects.toThrow('could not read the household timezone: read returned no data and no error')
   })
 })
 
@@ -284,6 +359,17 @@ describe('Trends categories and rules (#28)', () => {
     const off = await chartWith(rows)
     expect(on).toContainEqual({ category: 'Food & Drink', amount: 42 })
     expect(on).toEqual(off)
+  })
+
+  // #227: the stand-in answers with every column whatever a read asked for, so only this notices a read
+  // losing one. Without reimbursable_amount a repaid expense would count in full in spending.
+  it('still asks for what each read asked for', async () => {
+    await chartWith([wholeFoods(null)])
+    expect(selects).toEqual({
+      households: ['timezone'],
+      memberships: ['household_id'],
+      transactions: [`id, amount, date, merchant_name, user_category, pfc_primary, pfc_detailed, reimbursable_amount, ${SUGGESTION_EMBED}`, `id, amount, date, merchant_name, user_category, pfc_primary, pfc_detailed, reimbursable_amount, ${SUGGESTION_EMBED}`],
+    })
   })
 
   // Spec §7.4's coverage guard: every transactions read the page resolves carries the embed.

@@ -2,10 +2,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 // #28 spec §6.2. The stand-in is strict on purpose (a permissive one hid three dead guards here
 // before, #99): each write resolves only after the filters the route must apply, and records the
-// options it was called with, because stubs otherwise ignore `{ count: 'exact' }`.
+// options it was called with, because stubs otherwise ignore `{ count: 'exact' }`. The membership
+// answers as PostgREST sends it, rows or null data for an empty body (tests/stubs/rows-read.ts).
 const { db, getUser, assertEnvMatchesDatabase } = vi.hoisted(() => ({
   db: {
-    membership: { data: { household_id: 'hh-1' }, error: null } as { data: unknown; error: unknown },
+    membership: { data: [{ household_id: 'hh-1' }], error: null } as RowsReply,
     rule: { data: { id: 'r1', category_id: 'c-grocery' }, error: null } as { data: unknown; error: unknown },
     categories: { data: [] as unknown[], error: null } as { data: unknown; error: unknown },
     write: { error: null, count: 1 } as { error: unknown; count: number | null },
@@ -27,10 +28,11 @@ function builder(table: string) {
     record('eq', [col, v])
     return chain
   }
-  chain.maybeSingle = async () => (table === 'memberships' ? db.membership : db.rule)
+  chain.maybeSingle = async () => (table === 'memberships' ? rowsRead(db.membership).maybeSingle() : db.rule)
   chain.update = (...a: unknown[]) => (record('update', a), chain)
   chain.delete = (...a: unknown[]) => (record('delete', a), chain)
   chain.then = (resolve: (v: unknown) => unknown) => {
+    if (table === 'memberships') return Promise.resolve(db.membership).then(resolve)
     const wrote = db.calls.some((c) => c.table === table && (c.op === 'update' || c.op === 'delete'))
     if (!wrote) return Promise.resolve(table === 'categories' ? db.categories : { data: [], error: null }).then(resolve)
     // A write resolves only when filtered on BOTH the rule id and the category it expected.
@@ -53,6 +55,7 @@ vi.mock('@/lib/app-env', async (importOriginal) => ({
 import { EnvMismatchError } from '@/lib/app-env'
 import { PATCH, DELETE } from '@/app/api/category-rules/route'
 import { NO_ANSWER, REFUSED_5XX } from '../stubs/no-answer'
+import { rowsRead, type RowsReply } from '../stubs/rows-read'
 import { answerOf, UNKNOWN_ANSWER } from './helpers/route-answers'
 
 const CATS = [
@@ -72,7 +75,7 @@ const writes = () => db.calls.filter((c) => c.op === 'update' || c.op === 'delet
 const error = async (res: Response) => (await res.json()).error
 
 beforeEach(() => {
-  db.membership = { data: { household_id: 'hh-1' }, error: null }
+  db.membership = { data: [{ household_id: 'hh-1' }], error: null }
   db.rule = { data: { id: 'r1', category_id: 'c-grocery' }, error: null }
   db.categories = { data: CATS, error: null }
   db.write = { error: null, count: 1 }
@@ -266,10 +269,24 @@ describe.each([
     const { AuthRetryableFetchError } = await import('@supabase/supabase-js')
     getUser.mockResolvedValueOnce({ data: { user: null }, error: new AuthRetryableFetchError('down', 0) })
     expect((await call()).status).toBe(503)
-    db.membership = { data: null, error: null }
+    db.membership = { data: [], error: null }
     const res = await call()
     expect(res.status).toBe(403)
     expect(await error(res)).toBe("Your account isn't part of a household.")
+  })
+
+  // #273: an empty body is no answer, not "no household". Taken for one, the person was told their
+  // account isn't part of a household, when trying again was the truth.
+  it('answers 500, not 403, when the membership read returns no data and no error, logs it and writes nothing', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    db.membership = { data: null, error: null }
+    const res = await call()
+    expect(res.status).toBe(500)
+    expect(await error(res)).toBe('That could not be saved. Please try again.')
+    expect(log).toHaveBeenCalledWith('[category-rules] membership read failed', { message: 'read returned no data and no error' })
+    expect(writes()).toHaveLength(0)
+    expect(assertEnvMatchesDatabase).not.toHaveBeenCalled()
+    log.mockRestore()
   })
 
   it('logs the code and message when auth is unreachable', async () => {

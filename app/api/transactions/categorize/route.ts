@@ -27,7 +27,8 @@ import { unknownIfLost } from '@/lib/lost-reply'
 //
 // It is not the only writer of user_category. Renaming or deleting a category writes it in bulk,
 // outside these guards: rename_category and delete_category (db/migrations/023), which
-// app/api/categories/route.ts calls. A delete clears picks.
+// app/api/categories/route.ts calls. A delete clears picks. And a sync copies a pick from a pending
+// row to the posted row that replaced it (lib/ingest.ts, #279).
 //
 // 404 and 409 mean the picker's row is stale: the transaction is gone, the bank removed it, the
 // category was deleted, or the row changed. CategoryPicker reloads on either, so these say the latest

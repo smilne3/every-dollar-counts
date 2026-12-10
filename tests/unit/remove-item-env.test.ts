@@ -25,17 +25,17 @@ vi.mock('@/lib/plaid', () => ({
 }))
 vi.mock('@/lib/crypto', () => ({ decrypt }))
 // The guard sits after the auth and household-ownership checks, so those have to succeed for the
-// test to reach it. Same client shape as tests/unit/exchange-public-token-env.test.ts.
-vi.mock('@/lib/supabase/server', () => ({
-  createClient: async () => ({
-    auth: { getUser },
-    from: () => ({
-      select: () => ({
-        limit: () => ({ maybeSingle: async () => ({ data: { household_id: 'hh-1' } }) }),
-      }),
+// test to reach it. Same client shape as tests/unit/exchange-public-token-env.test.ts: the membership
+// as rows (#273).
+vi.mock('@/lib/supabase/server', async () => {
+  const { rowsRead } = await import('../stubs/rows-read')
+  return {
+    createClient: async () => ({
+      auth: { getUser },
+      from: () => ({ select: () => ({ limit: () => rowsRead({ data: [{ household_id: 'hh-1' }], error: null }) }) }),
     }),
-  }),
-}))
+  }
+})
 
 import { POST } from '@/app/api/plaid/remove-item/route'
 

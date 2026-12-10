@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 
-const { calls, tz, results, selects, onRead } = vi.hoisted(() => ({
+const { calls, tz, results, selects, onRead, gates, started } = vi.hoisted(() => ({
+  // A read waits for its gate, if a test set one, so a test can hold it and see what else starts
+  // meanwhile (#226). `started` is the order the reads were sent in.
+  gates: {} as Record<string, Promise<void> | undefined>,
+  started: [] as string[],
   // Every `.select()` the page sends, per table, so a test can pin the suggestion embed (§7.4).
   selects: {} as Record<string, string[]>,
   calls: { gte: [] as string[], lt: [] as string[] },
@@ -35,14 +39,15 @@ const chainFor = (table: string) => {
     calls.lt.push(v)
     return chain
   }
-  // maybeSingle only. Null data and no error is its answer for no row; .single() makes no row an
-  // error (PGRST116), which a stand-in answering null would hide (#172).
-  chain.maybeSingle = async () => results[table] ?? { data: null, error: null }
+  // No .maybeSingle() or .single(): this page reads its one-row answers as rows, since maybeSingle
+  // answers an empty body as it answers no row (#222), and .single() makes no row an error (#172).
+  // A read that went back to either fails here, instead of being handed the rows as one row.
   chain.then = (resolve: (v: unknown) => unknown) => {
+    if (!afterCursor) started.push(table)
     onRead[table]?.()
-    return Promise.resolve(
-      afterCursor ? { data: [], error: null } : (results[table] ?? { data: [], error: null })
-    ).then(resolve)
+    return Promise.resolve(gates[table])
+      .then(() => (afterCursor ? { data: [], error: null } : (results[table] ?? { data: [], error: null })))
+      .then(resolve)
   }
   return chain
 }
@@ -60,6 +65,7 @@ vi.mock('@/lib/supabase/admin', async () => {
     supabaseAdmin: {
       from: (table: string) => {
         if (table !== 'plaid_items') throw new Error(`budgets page read ${table} through the service-role client`)
+        started.push('plaid_items')
         return plaidItemsQuery(results.plaid_items ?? { data: [], error: null })
       },
     },
@@ -77,6 +83,8 @@ vi.mock('@/lib/category-context', async (importOriginal) => {
   return {
     ...actual,
     fetchCategoryContext: async () => {
+      started.push('categories')
+      await gates.categories
       const c = results.categories ?? { data: [], error: null }
       if (c.error) throw new Error(`could not read categories: ${c.error.message}`)
       const r = results.category_rules ?? { data: [], error: null }
@@ -93,7 +101,11 @@ vi.mock('@/lib/category-context', async (importOriginal) => {
 // The real module but for the timezone, so currentHouseholdId reads `results.memberships`.
 vi.mock('@/lib/household', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/household')>()),
-  householdTimezone: async () => tz.value,
+  householdTimezone: async () => {
+    started.push('timezone')
+    await gates.timezone
+    return tz.value
+  },
 }))
 
 import BudgetsPage from '@/app/(app)/budgets/page'
@@ -102,6 +114,7 @@ import { NotSyncingBanner } from '@/components/NotSyncingBanner'
 import { PageHeader } from '@/components/ui/PageHeader'
 import { catalogFingerprint } from '@/lib/category-rules'
 import { sug } from './helpers/category-context'
+import { SUGGESTION_EMBED } from '@/lib/category-context'
 import { blocks, bannerText } from './helpers/banner'
 import { controlWithText, expectTapTarget } from './helpers/tap-target'
 import { storedItem, FOREIGN_ITEMS } from '../stubs/plaid-items'
@@ -133,10 +146,12 @@ beforeEach(() => {
   calls.lt = []
   tz.value = 'America/New_York'
   for (const k of Object.keys(results)) delete results[k]
-  results.memberships = { data: { household_id: 'hh-1' }, error: null }
+  results.memberships = { data: [{ household_id: 'hh-1' }], error: null }
   results.plaid_items = { data: [], error: null }
   for (const k of Object.keys(selects)) delete selects[k]
   for (const k of Object.keys(onRead)) delete onRead[k]
+  for (const k of Object.keys(gates)) delete gates[k]
+  started.length = 0
   vi.unstubAllEnvs()
 })
 
@@ -145,6 +160,56 @@ afterEach(() => {
 })
 
 // The dashboard's banner, above this month's spending against each budget (#135).
+// #226: each read starts as soon as what it needs is known. The categories and the limits need
+// nothing, the month's transactions only the timezone, the banks only the household.
+describe('Budgets reads start together (#226)', () => {
+  function hold() {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    return { gate, release }
+  }
+  // Lets every started read run as far as it can. The timers are fake, so this, not a real wait.
+  const settle = () => vi.advanceTimersByTimeAsync(1)
+
+  it('starts the categories and the limits while the household is still being read', async () => {
+    const timezone = hold()
+    const membership = hold()
+    gates.timezone = timezone.gate
+    gates.memberships = membership.gate
+    const page = BudgetsPage()
+    await settle()
+    expect(started).toEqual(expect.arrayContaining(['timezone', 'memberships', 'categories', 'budgets']))
+    expect(started).not.toContain('transactions')
+    expect(started).not.toContain('plaid_items')
+    timezone.release()
+    membership.release()
+    await page
+  })
+
+  it("starts the month's transactions once the timezone is known, without waiting for the household", async () => {
+    const membership = hold()
+    gates.memberships = membership.gate
+    const page = BudgetsPage()
+    await settle()
+    expect(started).toContain('transactions')
+    expect(started).not.toContain('plaid_items')
+    membership.release()
+    await page
+    expect(started).toContain('plaid_items')
+  })
+
+  it('fails at once when the limits cannot be read, with the household still held', async () => {
+    const timezone = hold()
+    const membership = hold()
+    gates.timezone = timezone.gate
+    gates.memberships = membership.gate
+    results.budgets = { data: null, error: { message: 'boom' } }
+    await expect(BudgetsPage()).rejects.toThrow('could not read budgets: boom')
+    timezone.release()
+    membership.release()
+  })
+})
+
 describe('Budgets banks (#135)', () => {
   beforeEach(() => {
     vi.setSystemTime(new Date('2026-09-15T12:00:00Z'))
@@ -176,16 +241,30 @@ describe('Budgets banks (#135)', () => {
     await expect(BudgetsPage()).rejects.toThrow(/could not read linked banks: statement timeout/)
   })
 
+  // #222: postgrest-js reads an empty response body as no data and no error. That's a failed read, not "none".
+  // Rendered as none, every limit would read as unset.
+  it('fails loudly when the budgets read returns no data and no error', async () => {
+    results.budgets = { data: null, error: null }
+    await expect(BudgetsPage()).rejects.toThrow('could not read budgets: read returned no data and no error')
+  })
+
   it('fails loudly when the household read fails, rather than hiding the banner', async () => {
     results.memberships = { data: null, error: { message: 'permission denied' } }
     await expect(BudgetsPage()).rejects.toThrow(/could not read your household: permission denied/)
+  })
+
+  // #222: an empty body is no answer, not "no household". Read as no household, the page would read
+  // no banks, and a bank that isn't syncing would raise no banner.
+  it('fails loudly when the household read returns no data and no error, rather than reading no banks', async () => {
+    results.memberships = { data: null, error: null }
+    await expect(BudgetsPage()).rejects.toThrow('could not read your household: read returned no data and no error')
   })
 
   // #172: an account with no membership, which sign-in lets through when it can't read the membership
   // (lib/access.ts), has no household, so no banks. The page renders, as it did before it read
   // banks, and reads none: the read is set to fail here, so reading it would throw.
   it('renders for an account with no household, reading no banks', async () => {
-    results.memberships = { data: null, error: null }
+    results.memberships = { data: [], error: null }
     results.plaid_items = { data: null, error: { message: 'read for no household' } }
     expect(bannerText(await BudgetsPage())).toBe('')
   })
@@ -266,6 +345,18 @@ describe('Budgets categories and rules (#28)', () => {
     const off = await spendWith(rows)
     expect(on).toEqual({ 'Food & Drink': 42 })
     expect(on).toEqual(off)
+  })
+
+  // #227: the stand-in answers with every column whatever a read asked for, so only this notices a read
+  // losing one. Without reimbursable_amount a repaid expense would count in full in spending; without
+  // monthly_limit there'd be no limit to compare against.
+  it('still asks for what each read asked for', async () => {
+    await spendWith([])
+    expect(selects).toEqual({
+      memberships: ['household_id'],
+      budgets: ['category, monthly_limit'],
+      transactions: [`id, amount, date, merchant_name, user_category, pfc_primary, pfc_detailed, reimbursable_amount, ${SUGGESTION_EMBED}`],
+    })
   })
 
   // Spec §7.4's coverage guard: every transactions read the page resolves carries the embed.

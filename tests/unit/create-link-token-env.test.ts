@@ -18,16 +18,16 @@ vi.mock('@/lib/crypto', () => ({ decrypt }))
 vi.mock('@/lib/supabase/admin', () => ({
   supabaseAdmin: { from: () => ({ select: () => ({ eq: () => ({ maybeSingle: itemSingle }) }) }) },
 }))
-vi.mock('@/lib/supabase/server', () => ({
-  createClient: async () => ({
-    auth: { getUser },
-    from: () => ({
-      select: () => ({
-        limit: () => ({ maybeSingle: async () => ({ data: { household_id: 'hh-1' } }) }),
-      }),
+// The membership answers as rows, as PostgREST sends them (#273).
+vi.mock('@/lib/supabase/server', async () => {
+  const { rowsRead } = await import('../stubs/rows-read')
+  return {
+    createClient: async () => ({
+      auth: { getUser },
+      from: () => ({ select: () => ({ limit: () => rowsRead({ data: [{ household_id: 'hh-1' }], error: null }) }) }),
     }),
-  }),
-}))
+  }
+})
 // Keep the real EnvMismatchError so the route's 409/500 split is exercised for real; replace only
 // the assertion the test drives.
 vi.mock('@/lib/app-env', async (importOriginal) => ({

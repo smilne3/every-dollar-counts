@@ -31,17 +31,16 @@ vi.mock('@/lib/plaid', () => ({
   plaidClient: { itemPublicTokenExchange, itemRemove },
 }))
 // The guard sits AFTER the auth and household checks, so those have to succeed for the test to
-// reach it. Same client shape as tests/unit/manual-assets-env.test.ts.
-vi.mock('@/lib/supabase/server', () => ({
-  createClient: async () => ({
-    auth: { getUser },
-    from: () => ({
-      select: () => ({
-        limit: () => ({ maybeSingle: async () => ({ data: { household_id: 'hh-1' } }) }),
-      }),
+// reach it. Same client shape as tests/unit/manual-assets-env.test.ts: the membership as rows (#273).
+vi.mock('@/lib/supabase/server', async () => {
+  const { rowsRead } = await import('../stubs/rows-read')
+  return {
+    createClient: async () => ({
+      auth: { getUser },
+      from: () => ({ select: () => ({ limit: () => rowsRead({ data: [{ household_id: 'hh-1' }], error: null }) }) }),
     }),
-  }),
-}))
+  }
+})
 vi.mock('@/lib/crypto', () => ({ encrypt: (s: string) => s }))
 vi.mock('@/lib/ingest', () => ({ storeAccounts, syncAndStore }))
 // Slot bookkeeping (#51) is not what this suite is about, and it writes through the same
