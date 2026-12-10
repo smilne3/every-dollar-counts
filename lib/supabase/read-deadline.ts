@@ -20,7 +20,8 @@ function isLimited(input: RequestInfo | URL, init?: RequestInit) {
   const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase()
   // Only reads, because a write that's cut off may still have happened, and the caller couldn't tell. That
   // leaves Supabase Auth's session refresh alone too: it's a POST, which auth-js retries for about 25
-  // seconds on purpose (proxy.ts, #143). The app makes no .rpc() calls.
+  // seconds on purpose (proxy.ts, #143). It leaves the app's .rpc() calls alone too, rename_category and
+  // delete_category (app/api/categories/route.ts): each is a POST, and each writes.
   if (method !== 'GET' && method !== 'HEAD') return false
   try {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url

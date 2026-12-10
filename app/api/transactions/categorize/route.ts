@@ -25,9 +25,10 @@ import { unknownIfLost } from '@/lib/lost-reply'
 //   test is pfc_detailed alone, because isCreditCardPayment turns false once a pick is set;
 // - write a row the bank removed.
 //
-// It is not the only writer of user_category: app/api/categories/route.ts also writes it in bulk on
-// rename and delete (a delete clears picks), outside these guards (#100), and a sync copies a pick
-// from a pending row to the posted row that replaced it (lib/ingest.ts, #279).
+// It is not the only writer of user_category. Renaming or deleting a category writes it in bulk,
+// outside these guards: rename_category and delete_category (db/migrations/023), which
+// app/api/categories/route.ts calls. A delete clears picks. And a sync copies a pick from a pending
+// row to the posted row that replaced it (lib/ingest.ts, #279).
 //
 // 404 and 409 mean the picker's row is stale: the transaction is gone, the bank removed it, the
 // category was deleted, or the row changed. CategoryPicker reloads on either, so these say the latest
